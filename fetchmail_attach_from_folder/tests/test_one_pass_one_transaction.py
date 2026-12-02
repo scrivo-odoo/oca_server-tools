@@ -679,7 +679,8 @@ class TestReadIsTold(PassCase):
 class TestNoSecondCursor(BaseCase):
     """P7: the pass has one transaction; the field of a refusal has the writers that the design names."""
 
-    ALLOWED = {"_record_refusal", "_clear_refusal", "write", "_write_words_cleaned", "create"}
+    GUARDED = {"error_date", "error_message", "read_date"}
+    ALLOWED = {"_record_refusal", "_clear_refusal", "_mark_read", "write", "_write_words_cleaned"}
 
     def sources(self):
         models = pathlib.Path(__file__).resolve().parent.parent / "models"
@@ -700,11 +701,11 @@ class TestNoSecondCursor(BaseCase):
             for function in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
                 for node in ast.walk(function):
                     written = None
-                    if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and node.attr in {"error_date", "error_message"}:
+                    if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and node.attr in self.GUARDED:
                         written = node.attr
                     if isinstance(node, ast.Dict):
                         keys = {k.value for k in node.keys if isinstance(k, ast.Constant)}
-                        if keys & {"error_date", "error_message"} and function.name not in self.ALLOWED:
+                        if keys & self.GUARDED and function.name not in self.ALLOWED:
                             written = "a dictionary of values"
                     if written and function.name not in self.ALLOWED:
                         self.fail(f"{name}:{node.lineno} writes {written} in {function.name}, which is not a door of the refusal")

@@ -12,6 +12,9 @@ from odoo.addons.mail.models.fetchmail import MAIL_SERVER_DEACTIVATE_TIME
 _logger = logging.getLogger(__name__)
 
 ERROR_FIELDS = ("error_date", "error_message")
+# The fields that only the door of `write` lets a value into, so that a record that is made and
+# one that is changed take them by one rule.
+GUARDED_FIELDS = ERROR_FIELDS + ("read_date",)
 
 list_response_pattern = re.compile(
     r'\((?P<flags>.*?)\) "(?P<delimiter>.*)" (?P<name>.*)'
@@ -156,17 +159,25 @@ class FetchmailServer(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list):
-        """The words of a new server are written after it is made, through the door above, so that the text never reaches the database as it was given."""
-        texts = [vals.get("error_message") for vals in vals_list]
+        """The guarded fields of a new server are written after it is made, through the door above.
+
+        What reaches the database for `error_date`, `error_message` and `read_date` is
+        judged by one rule, whether the server is made or changed: the words never hold
+        a secret, and the moment of reading comes with a pass and with nothing else.
+        """
+        given = [
+            {key: value for key, value in vals.items() if key in GUARDED_FIELDS}
+            for vals in vals_list
+        ]
         servers = super().create(
             [
-                {key: value for key, value in vals.items() if key != "error_message"}
+                {key: value for key, value in vals.items() if key not in GUARDED_FIELDS}
                 for vals in vals_list
             ]
         )
-        for server, text in zip(servers, texts):
-            if text:
-                server.write({"error_message": text})
+        for server, values in zip(servers, given):
+            if values:
+                server.write(values)
         return servers
 
     def _record_refusal(self, error):
