@@ -4,7 +4,10 @@ import ast
 import email
 import email.policy
 import logging
+from collections import namedtuple
 from xmlrpc import client as xmlrpclib
+
+import psycopg2
 
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
@@ -13,6 +16,18 @@ from odoo.tools.mail import decode_message_header, email_split_and_format
 from .. import match_algorithm
 
 _logger = logging.getLogger(__name__)
+
+DATABASE_WORDS = (
+    "The books could not take what was read from this server (a database error); "
+    "the pass was stopped and will start again."
+)
+MAILS_NOT_TAKEN_WORDS = (
+    "%d message(s) of the folder failed, so the folder was not read to its end."
+)
+
+
+Pass = namedtuple("Pass", ["held", "skipped"])
+Pass.__doc__ = """What a pass says to its caller. `held`: ids of the servers whose folders were not all read to their end and accepted, so that nothing may take their error away. `skipped`: ids of the servers the walk never reached because of an error of the database."""
 
 
 class FetchmailServerFolder(models.Model):
@@ -252,33 +267,163 @@ class FetchmailServerFolder(models.Model):
     def fetch_mail(self):
         """Retrieve all mails for IMAP folders.
 
-        We will use a separate connection for each folder.
+        See `_pull`, which says what comes of a folder that is refused.
         """
-        for this in self:
-            if not this.active or this.state != "done":
-                continue
-            connection = None
+        self._pull()
+
+    def _pull(self):
+        """Retrieve all mails for IMAP folders in one pass, in one transaction; returns what the caller needs to know (`Pass`).
+
+        We will use a separate connection for each folder.
+
+        A folder that cannot be reached or read does not stop the others, and the
+        pass does not raise. The refusal is written on the server, where a person
+        looks for it (`_record_refusal`), and taken away again when every folder of
+        a server that is read by its folders only has been read (`_clear_refusal`),
+        which is also the moment the server counts as read (`_mark_read`). What goes
+        wrong while a connection is closed is a refusal of that folder like any
+        other and cannot lose one that was caught before it: the refusals are
+        written when the walk ends, whatever ended it (`_settle`).
+
+        The whole walk stands in one point of the transaction (`cr.savepoint()`).
+        An error of the database stops it: PostgreSQL aborts the transaction, and
+        every later query of the pass would fail. The pass goes back to the point,
+        which takes back what the pass wrote and nothing the caller wrote before
+        it; the refusals are written and the transaction is fixed, so that the
+        refusal outlives whatever the caller does next. The servers after the one
+        that failed were not reached and are not refused: their mailbox did not
+        answer wrongly. A pass that goes well fixes nothing; the caller does.
+        """
+        cr = self.env.cr
+        folders = self.filtered(lambda folder: folder.active and folder.state == "done")
+        # What a refusal needs is taken before any work, while the transaction is whole:
+        # after an error of the database nothing is read from the books until it is taken back.
+        plan = [
+            (f.id, f.server_id.id, f.server_id.server_type, f.server_id.name) for f in folders
+        ]
+        confirmed = {
+            server.id: set(server.folder_ids.filtered(lambda f: f.active and f.state == "done").ids)
+            for server in folders.server_id
+        }
+        refused = {}  # server id -> the first error of this pass
+        read = set()  # ids of the folders read to their end and accepted
+        started = set()  # ids of the servers a folder of which was tried
+        stopped = False
+        last_server = None
+        savepoint = cr.savepoint()
+        try:
+            for folder_id, server_id, server_type, server_name in plan:
+                folder = self.browse(folder_id)
+                started.add(server_id)
+                last_server = server_id
+                connection = None
+                try:
+                    # New connection per folder
+                    connection = folder.server_id._connect__()
+                    folder.check_imap_archive_folder(connection)
+                    failed_mails = folder.retrieve_imap_folder(connection)
+                    connection.close()
+                except psycopg2.Error:
+                    self._log_refused(server_type, server_name)
+                    refused.setdefault(server_id, UserError(DATABASE_WORDS))
+                    stopped = True
+                    break
+                except Exception as error:
+                    self._log_refused(server_type, server_name)
+                    refused.setdefault(server_id, error)
+                else:
+                    if failed_mails:
+                        refused.setdefault(server_id, UserError(MAILS_NOT_TAKEN_WORDS % failed_mails))
+                    else:
+                        read.add(folder_id)
+                finally:
+                    closed = self._close_connection(connection, server_type, server_name)
+                    if closed:
+                        refused.setdefault(server_id, closed)
+                        read.discard(folder_id)
+        finally:
+            stopped = self._close_point(savepoint, stopped, refused, last_server)
+            if stopped:
+                held = set(confirmed)
+                skipped = set(confirmed) - started
+            else:
+                held = set(refused) | {sid for sid, ids in confirmed.items() if ids - read}
+                skipped = set()
+            self._settle(refused, confirmed, held, stopped)
+            if stopped:
+                # the refusals outlive whatever the caller does next
+                cr.commit()
+        return Pass(frozenset(held), frozenset(skipped))
+
+    @staticmethod
+    def _close_point(savepoint, stopped, refused, last_server):
+        """Let the point of the pass go; when the pass has to be taken back, take it back. Returns whether it was.
+
+        A point whose transaction was aborted by an error of the database that
+        something on the way caught cannot be released: it is taken back, as an
+        error of the database that stopped the pass, for the server last tried.
+        """
+        if stopped:
+            savepoint.close(rollback=True)
+            return True
+        try:
+            savepoint.close(rollback=False)
+        except psycopg2.Error:
+            savepoint.close(rollback=True)
+            if last_server is not None:
+                refused.setdefault(last_server, UserError(DATABASE_WORDS))
+            return True
+        return False
+
+    @staticmethod
+    def _log_refused(server_type, server_name):
+        _logger.error(
+            "General failure when trying to connect to %(server_type)s server %(server)s.",
+            {"server_type": server_type, "server": server_name},
+            exc_info=True,
+        )
+
+    @staticmethod
+    def _close_connection(connection, server_type, server_name):
+        """Log out of a connection; the error it raised, or None. It never raises: a connection that broke is not logged out cleanly either."""
+        if not connection:
+            return None
+        try:
+            connection.logout()
+        except Exception as error:
+            _logger.error(
+                "Failed to close the connection to %(server_type)s server %(server)s.",
+                {"server_type": server_type, "server": server_name},
+                exc_info=True,
+            )
+            return error
+        return None
+
+    def _settle(self, refused, confirmed, held, stopped):
+        """Write what the pass found on the servers: the refusals, and, for a server none of whose folders is held, the end of its error and the moment it was read. A server whose write fails, in Python or in the database, does not stop the writes of the others."""
+        servers = self.env["fetchmail.server"]
+        for server_id, error in refused.items():
+            server = servers.browse(server_id)
             try:
-                # New connection per folder
-                connection = this.server_id._connect__()
-                this.check_imap_archive_folder(connection)
-                this.retrieve_imap_folder(connection)
-                connection.close()
+                with server.env.cr.savepoint():
+                    server._record_refusal(error)
             except Exception:
-                _logger.error(
-                    (
-                        "General failure when trying to connect to"
-                        " %(server_type)s server %(server)s."
-                    ),
-                    {
-                        "server_type": this.server_id.server_type,
-                        "server": this.server_id.name,
-                    },
-                    exc_info=True,
+                _logger.exception("Failed to write the refusal of server %s.", server_id)
+        if stopped:
+            return
+        passing = servers.with_context(fetchmail_held_servers=frozenset(held))
+        for server_id in confirmed:
+            if server_id in held:
+                continue
+            server = passing.browse(server_id)
+            try:
+                with server.env.cr.savepoint():
+                    server._clear_refusal()
+                    server._mark_read()
+            except Exception:
+                _logger.exception(
+                    "Failed to take the error away from server %s.", server_id
                 )
-            finally:
-                if connection:
-                    connection.logout()
 
     def check_imap_archive_folder(self, connection):
         """If archive folder specified, check existance and create when needed."""
@@ -369,6 +514,11 @@ class FetchmailServerFolder(models.Model):
         remembers. When it remembers one and the server answers another value, or
         none, the folder is not read (`_stop_for_changed_uid_validity`); with none
         remembered the folder is read as usual, for the first time.
+
+        Returns the number of mails that raised: the folder was not read to its
+        end when it is not zero. A mail that matches nothing, or that the books hold
+        already, is an ordinary outcome and does not count. An error of the
+        database in the point of a mail is not caught: it stops the pass.
         """
         self.ensure_one()
         criteria = self.get_criteria()
@@ -391,6 +541,7 @@ class FetchmailServerFolder(models.Model):
             uids = [uid for uid in uids if int(uid) > int(self.last_uid)]
         done_uids = []  # the unbroken run of mail taken, up to the first that failed
         failed = False
+        failed_mails = 0
         for message_uid in uids:
             # We will accept exceptions for single messages
             try:
@@ -399,15 +550,20 @@ class FetchmailServerFolder(models.Model):
                 self.env.cr.execute("release savepoint apply_matching")
                 if not failed:
                     done_uids.append(message_uid)
-            except Exception:
+            except Exception as error:
                 self.env.cr.execute("rollback to savepoint apply_matching")
+                if isinstance(error, psycopg2.Error):
+                    # the books could not take it: the pass stops (see `_pull`)
+                    raise
                 failed = True
+                failed_mails += 1
                 _logger.exception(
                     "Failed to fetch mail %(message_uid)s from server %(server)s",
                     {"message_uid": message_uid, "server": self.server_id.name},
                 )
         if self.fetch_new_uids_only:
             self._remember_uids(uid_validity, was_new, done_uids)
+        return failed_mails
 
     def get_message_uids(self, connection, criteria):
         """Return imap ids of messages to process"""
