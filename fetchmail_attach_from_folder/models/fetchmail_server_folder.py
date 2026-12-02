@@ -258,46 +258,89 @@ class FetchmailServerFolder(models.Model):
         pull does not raise. The refusal is written on the server, where a person
         looks for it (`_record_refusal`), and taken away again when every folder of
         a server that is read by its folders only has been read
-        (`_clear_refusal`).
+        (`_clear_refusal`). What goes wrong while a connection is closed is a refusal
+        of that folder like any other and cannot lose one that was caught before it:
+        the refusals are written when the walk ends, whatever ended it (`_settle`).
         """
         refused = {}  # server -> the first error of this pull
         read = self.browse()
-        for this in self:
-            if not this.active or this.state != "done":
-                continue
-            connection = None
-            try:
-                # New connection per folder
-                connection = this.server_id._connect__()
-                this.check_imap_archive_folder(connection)
-                this.retrieve_imap_folder(connection)
-                connection.close()
-            except Exception as error:
-                _logger.error(
-                    (
-                        "General failure when trying to connect to"
-                        " %(server_type)s server %(server)s."
-                    ),
-                    {
-                        "server_type": this.server_id.server_type,
-                        "server": this.server_id.name,
-                    },
-                    exc_info=True,
-                )
-                refused.setdefault(this.server_id, error)
-            else:
-                read |= this
-            finally:
-                if connection:
-                    connection.logout()
+        try:
+            for this in self:
+                if not this.active or this.state != "done":
+                    continue
+                connection = None
+                try:
+                    # New connection per folder
+                    connection = this.server_id._connect__()
+                    this.check_imap_archive_folder(connection)
+                    this.retrieve_imap_folder(connection)
+                    connection.close()
+                except Exception as error:
+                    _logger.error(
+                        (
+                            "General failure when trying to connect to"
+                            " %(server_type)s server %(server)s."
+                        ),
+                        {
+                            "server_type": this.server_id.server_type,
+                            "server": this.server_id.name,
+                        },
+                        exc_info=True,
+                    )
+                    refused.setdefault(this.server_id, error)
+                else:
+                    read |= this
+                finally:
+                    closed = this._close_connection(connection)
+                    if closed:
+                        refused.setdefault(this.server_id, closed)
+                        read -= this
+        finally:
+            self._settle(refused, read)
+
+    def _close_connection(self, connection):
+        """Log out of a connection; the error it raised, or None. It never raises: a connection that broke is not logged out cleanly either."""
+        self.ensure_one()
+        if not connection:
+            return None
+        try:
+            connection.logout()
+        except Exception as error:
+            _logger.error(
+                "Failed to close the connection to %(server_type)s server %(server)s.",
+                {
+                    "server_type": self.server_id.server_type,
+                    "server": self.server_id.name,
+                },
+                exc_info=True,
+            )
+            return error
+        return None
+
+    def _settle(self, refused, read):
+        """Write what the pull found on the servers: the refusals, and the end of the error of a server whose every confirmed folder was read. A server whose write fails does not stop the writes of the others."""
         for server, error in refused.items():
-            server._record_refusal(error)
+            try:
+                server._record_refusal(error)
+            except Exception:
+                _logger.exception(
+                    "Failed to write the refusal of server %s.", server.name
+                )
         for server in read.server_id:
-            if server not in refused and not (
+            if server in refused:
+                continue
+            pending = (
                 server.folder_ids.filtered(lambda f: f.active and f.state == "done")
                 - read
-            ):
+            )
+            if pending:
+                continue
+            try:
                 server._clear_refusal()
+            except Exception:
+                _logger.exception(
+                    "Failed to take the error away from server %s.", server.name
+                )
 
     def check_imap_archive_folder(self, connection):
         """If archive folder specified, check existance and create when needed."""

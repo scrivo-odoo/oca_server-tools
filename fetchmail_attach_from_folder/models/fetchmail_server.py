@@ -74,7 +74,7 @@ class FetchmailServer(models.Model):
         self.state = "draft"
         return result
 
-    def _words_of(self, error, limit=300):
+    def _words(self, text, limit=300):
         """The words of an error as one short line, without a secret of the server.
 
         The password and every token of the server (a field named `*_token`) are
@@ -87,10 +87,35 @@ class FetchmailServer(models.Model):
             for name, field in server._fields.items()
             if field.type == "char" and (name == "password" or name.endswith("_token"))
         ]
-        words = " ".join(exception_to_unicode(error).split())
+        words = " ".join((text or "").split())
         for secret in sorted(filter(None, secrets), key=len, reverse=True):
             words = words.replace(secret, "***")
         return words[:limit]
+
+    def write(self, vals):
+        """The one door of the words of an error: whoever writes `error_message`, the pull of Odoo for the INBOX as well as the pull of the folders, gets them cleaned (`_words`)."""
+        if vals.get("error_message"):
+            for server in self:
+                super(FetchmailServer, server).write(
+                    {**vals, "error_message": server._words(vals["error_message"])}
+                )
+            return True
+        return super().write(vals)
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        """The words of a new server are written after it is made, through the door above, so that the text never reaches the database as it was given."""
+        texts = [vals.get("error_message") for vals in vals_list]
+        servers = super().create(
+            [
+                {key: value for key, value in vals.items() if key != "error_message"}
+                for vals in vals_list
+            ]
+        )
+        for server, text in zip(servers, texts):
+            if text:
+                server.write({"error_message": text})
+        return servers
 
     def _record_refusal(self, error):
         """Write a refusal of the pull of the folders on the server, as Odoo does for the INBOX.
@@ -104,7 +129,7 @@ class FetchmailServer(models.Model):
             self.error_date = self.env.context.get(
                 "fetchmail_first_error"
             ) or fields.Datetime.now()
-            self.error_message = self._words_of(error)
+            self.error_message = exception_to_unicode(error)
         if self.error_date < fields.Datetime.now() - MAIL_SERVER_DEACTIVATE_TIME:
             self.set_draft()
             self.env["ir.cron"]._notify_admin(

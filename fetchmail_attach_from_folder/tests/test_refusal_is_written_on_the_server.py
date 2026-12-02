@@ -43,13 +43,17 @@ WORDS = "[AUTHENTICATIONFAILED] Invalid credentials (Failure)"
 
 
 class Connection:
-    """What a pull does with the connection it is given: it closes it and logs out."""
+    """What a pull does with the connection it is given: it closes it and logs out. `logout_error` is what the log-out raises (a connection that broke is not logged out cleanly either)."""
+
+    def __init__(self, logout_error=None):
+        self.logout_error = logout_error
 
     def close(self):
         pass
 
     def logout(self):
-        pass
+        if self.logout_error:
+            raise self.logout_error
 
 
 class TestRefusalIsWrittenOnTheServer(TransactionCase):
@@ -140,6 +144,13 @@ class TestRefusalIsWrittenOnTheServer(TransactionCase):
     def pull(self, *servers):
         """One scheduled pull over these servers, the way Odoo makes it."""
         return self.env["fetchmail.server"].browse([s.id for s in servers])._fetch_mail()
+
+    def pull_quietly(self, *servers):
+        """The pull as the scheduled action makes it; a failure of the clean-up that comes out of it is the defect, said as a failure of the probe."""
+        try:
+            return self.pull(*servers)
+        except Exception as error:  # noqa: BLE001
+            self.fail(f"the pull raised {error!r}: what went wrong while the connection was closed came out of it, and the refusals and the servers after it were lost")
 
     def refused(self, error=None):
         return error or UserError(f"{WORDS} for {PASSWORD}")
@@ -303,6 +314,111 @@ class TestRefusalIsWrittenOnTheServer(TransactionCase):
         with self.pulling(), patch.object(CoreFetchmailServer, "_fetch_mail", inbox_refused):
             self.pull(server)
         self.assertEqual(self.written(server)[1], "the inbox is refused")
+
+    # ---- every writer of the words, not one of them (the pull of Odoo writes the field too)
+
+    def test_a_refusal_that_the_pull_of_odoo_writes_has_no_secret_of_the_server(self):
+        """The pull of Odoo for the INBOX writes `exception_to_unicode(error)` as it is; the words must come out clean whoever writes them."""
+        server = self.server("plain_core", folders_only=False)
+        with self.pulling(connect=self.refused()):
+            self.pull(server)
+        _date, words = self.written(server)
+        self.assertTrue(words, "the refusal of the INBOX was not written at all")
+        self.assertNotIn(PASSWORD, words, "the pull of Odoo wrote the password of the server in the words")
+        self.assertIn("Invalid credentials", words)
+        self.assertEqual(len(words.splitlines()), 1)
+        self.assertLessEqual(len(words), 300)
+
+    def test_the_words_of_a_server_take_no_secret_by_a_write_or_a_create_of_the_field(self):
+        server = self.server("any_writer")
+        server.write({"error_message": f"{WORDS}\nfor {PASSWORD}"})
+        self.assertNotIn(PASSWORD, self.written(server)[1])
+        self.assertEqual(len(self.written(server)[1].splitlines()), 1)
+        created = self.env["fetchmail.server"].create(
+            {
+                "name": "created_with_words",
+                "server": "imap.example.test",
+                "port": 993,
+                "is_ssl": True,
+                "server_type": "imap",
+                "user": "created@example.test",
+                "password": PASSWORD,
+                "error_message": f"{WORDS} for {PASSWORD}",
+            }
+        )
+        self.assertNotIn(PASSWORD, self.written(created)[1])
+        self.assertIn("Invalid credentials", self.written(created)[1])
+
+    def test_the_words_that_hold_no_secret_are_kept_as_they_are_and_the_error_can_be_taken_away(self):
+        server = self.server("plain_words")
+        server.write({"error_date": fields.Datetime.now(), "error_message": "Authentication failed."})
+        self.assertEqual(self.written(server)[1], "Authentication failed.")
+        server.write({"error_date": False, "error_message": False})
+        self.assertEqual(self.written(server), (False, False))
+
+    # ---- what goes wrong while the connection is closed does not hide a refusal or stop the others
+
+    def test_a_close_that_fails_after_a_refused_archive_does_not_hide_the_refusal(self):
+        server = self.server("close_after_archive")
+        broken = lambda record: Connection(ConnectionError("disconnect failed"))  # noqa: E731
+        with self.pulling(connect=broken, archive=ConnectionError("archive failed")):
+            self.pull_quietly(server)
+        date, words = self.written(server)
+        self.assertTrue(date, "the refusal of the archive folder was lost with the failure of the close")
+        self.assertIn("archive failed", words, "the first error is the one that is kept")
+        self.assertNotIn("disconnect failed", words)
+
+    def test_a_close_that_fails_after_a_folder_was_read_is_written_and_the_folder_is_not_counted_read(self):
+        clean = self.server("close_after_read")
+        sick = self.server(
+            "close_after_read_sick",
+            error_date=fields.Datetime.now() - timedelta(days=1),
+            error_message="Authentication failed.",
+        )
+        broken = lambda record: Connection(ConnectionError("disconnect failed"))  # noqa: E731
+        with self.pulling(connect=broken):
+            self.pull_quietly(clean, sick)
+        date, words = self.written(clean)
+        self.assertTrue(date, "a close that failed is not written")
+        self.assertIn("disconnect failed", words)
+        self.assertTrue(self.written(sick)[0], "a folder whose connection did not close was counted read and took the old error away")
+
+    def test_a_close_that_fails_on_one_server_does_not_stop_the_servers_after_it(self):
+        first, second = self.server("close_fails_first"), self.server("close_fine_second")
+        pulled = []
+
+        def connect(record):
+            return Connection(ConnectionError("disconnect failed") if record == first else None)
+
+        with self.pulling(connect=connect, retrieve=lambda folder: pulled.append(folder.server_id.name)):
+            self.pull_quietly(first, second)
+        self.assertEqual(pulled, ["close_fails_first", "close_fine_second"], "the servers after the one whose close failed were not read")
+        self.assertTrue(self.written(first)[0])
+        self.assertEqual(self.written(second), (False, False))
+
+    def test_a_server_whose_refusal_cannot_be_written_does_not_stop_the_others_from_being_written(self):
+        old = self.server(
+            "write_fails",
+            error_date=fields.Datetime.now() - MAIL_SERVER_DEACTIVATE_TIME - timedelta(days=1),
+            error_message="Authentication failed.",
+        )
+        fresh = self.server("write_goes_on")
+        with self.pulling(connect=self.refused()), patch.object(self.registry["ir.cron"], "_notify_admin", side_effect=RuntimeError("no mail to the administrator")):
+            self.pull_quietly(old, fresh)
+        self.assertTrue(self.written(fresh)[0], "the refusal of the server after the one whose notice failed was not written")
+
+    def test_a_server_that_odoo_pulls_keeps_its_error_when_odoo_clears_it_and_the_folder_and_its_close_both_fail(self):
+        server = self.server("plain_both_fail", folders_only=False)
+        first = fields.Datetime.now() - timedelta(days=3)
+        server.write({"error_date": first, "error_message": "a folder is refused"})
+
+        def inbox_read(servers, batch_limit=50):
+            servers.write({"error_date": False, "error_message": False})
+
+        broken = lambda record: Connection(ConnectionError("disconnect failed"))  # noqa: E731
+        with self.pulling(connect=broken, retrieve=ConnectionError("folder cut")), patch.object(CoreFetchmailServer, "_fetch_mail", inbox_read):
+            self.pull_quietly(server)
+        self.assertEqual(self.written(server)[0], first, "Odoo cleared the error after the INBOX and a folder that failed twice did not put it back")
 
     # ---- what a person asks is not a pass
 
