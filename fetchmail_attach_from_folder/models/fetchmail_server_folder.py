@@ -4,7 +4,10 @@ import ast
 import email
 import email.policy
 import logging
+from contextlib import contextmanager
 from xmlrpc import client as xmlrpclib
+
+import psycopg2
 
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
@@ -13,6 +16,33 @@ from odoo.tools.mail import decode_message_header, email_split_and_format
 from .. import match_algorithm
 
 _logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def step_of_a_pull(cr):
+    """Run one step of a pull in a savepoint that an error of the database takes back.
+
+    PostgreSQL aborts the whole transaction on an error, and the transaction is shared
+    with every server and folder after this one: caught in Python, the error would
+    still make each next query fail. The step goes back to where it began, the pull
+    goes on. Any other exception leaves what the step did (a folder put back to draft
+    before it refuses to be read stays in draft) and comes out as it was.
+    """
+    savepoint = cr.savepoint()
+    try:
+        yield
+    except psycopg2.Error:
+        savepoint.close(rollback=True)
+        raise
+    except Exception:
+        try:
+            savepoint.close(rollback=False)
+        except psycopg2.Error:
+            # an error of the database that was caught on the way had aborted it
+            savepoint.close(rollback=True)
+        raise
+    else:
+        savepoint.close(rollback=False)
 
 
 class FetchmailServerFolder(models.Model):
@@ -252,6 +282,13 @@ class FetchmailServerFolder(models.Model):
     def fetch_mail(self):
         """Retrieve all mails for IMAP folders.
 
+        See `_pull`, which says what comes of a folder that is refused.
+        """
+        self._pull()
+
+    def _pull(self):
+        """Retrieve all mails for IMAP folders; the servers one of whose folders was refused.
+
         We will use a separate connection for each folder.
 
         A folder that cannot be reached or read does not stop the others, and the
@@ -261,6 +298,8 @@ class FetchmailServerFolder(models.Model):
         (`_clear_refusal`). What goes wrong while a connection is closed is a refusal
         of that folder like any other and cannot lose one that was caught before it:
         the refusals are written when the walk ends, whatever ended it (`_settle`).
+        Each folder is read in a step that an error of the database takes back
+        (`step_of_a_pull`), so that the folders and servers after it are still read.
         """
         refused = {}  # server -> the first error of this pull
         read = self.browse()
@@ -270,11 +309,12 @@ class FetchmailServerFolder(models.Model):
                     continue
                 connection = None
                 try:
-                    # New connection per folder
-                    connection = this.server_id._connect__()
-                    this.check_imap_archive_folder(connection)
-                    this.retrieve_imap_folder(connection)
-                    connection.close()
+                    with step_of_a_pull(this.env.cr):
+                        # New connection per folder
+                        connection = this.server_id._connect__()
+                        this.check_imap_archive_folder(connection)
+                        this.retrieve_imap_folder(connection)
+                        connection.close()
                 except Exception as error:
                     _logger.error(
                         (
@@ -297,6 +337,7 @@ class FetchmailServerFolder(models.Model):
                         read -= this
         finally:
             self._settle(refused, read)
+        return self.env["fetchmail.server"].union(*refused)
 
     def _close_connection(self, connection):
         """Log out of a connection; the error it raised, or None. It never raises: a connection that broke is not logged out cleanly either."""
@@ -318,10 +359,11 @@ class FetchmailServerFolder(models.Model):
         return None
 
     def _settle(self, refused, read):
-        """Write what the pull found on the servers: the refusals, and the end of the error of a server whose every confirmed folder was read. A server whose write fails does not stop the writes of the others."""
+        """Write what the pull found on the servers: the refusals, and the end of the error of a server whose every confirmed folder was read. A server whose write fails, in Python or in the database, does not stop the writes of the others."""
         for server, error in refused.items():
             try:
-                server._record_refusal(error)
+                with server.env.cr.savepoint():
+                    server._record_refusal(error)
             except Exception:
                 _logger.exception(
                     "Failed to write the refusal of server %s.", server.name
@@ -336,7 +378,8 @@ class FetchmailServerFolder(models.Model):
             if pending:
                 continue
             try:
-                server._clear_refusal()
+                with server.env.cr.savepoint():
+                    server._clear_refusal()
             except Exception:
                 _logger.exception(
                     "Failed to take the error away from server %s.", server.name

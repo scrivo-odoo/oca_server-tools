@@ -11,6 +11,8 @@ from odoo.addons.mail.models.fetchmail import MAIL_SERVER_DEACTIVATE_TIME
 
 _logger = logging.getLogger(__name__)
 
+ERROR_FIELDS = ("error_date", "error_message")
+
 list_response_pattern = re.compile(
     r'\((?P<flags>.*?)\) "(?P<delimiter>.*)" (?P<name>.*)'
 )
@@ -74,30 +76,69 @@ class FetchmailServer(models.Model):
         self.state = "draft"
         return result
 
-    def _words(self, text, limit=300):
+    @api.model
+    def _secret_fields(self):
+        """The names of the fields that hold a secret of a server: the password and every token."""
+        return [
+            name
+            for name, field in self._fields.items()
+            if field.type == "char" and (name == "password" or name.endswith("_token"))
+        ]
+
+    def _words(self, text, limit=300, incoming=None):
         """The words of an error as one short line, without a secret of the server.
 
         The password and every token of the server (a field named `*_token`) are
-        replaced: a mailbox may repeat what it was given in its refusal.
+        replaced: a mailbox may repeat what it was given in its refusal. A secret
+        counts whether the server holds it already or it comes in the same write as
+        the words (`incoming`, the values of that write).
         """
         self.ensure_one()
         server = self.sudo()
-        secrets = [
-            server[name]
-            for name, field in server._fields.items()
-            if field.type == "char" and (name == "password" or name.endswith("_token"))
-        ]
+        names = self._secret_fields()
+        secrets = [server[name] for name in names]
+        secrets += [(incoming or {}).get(name) for name in names]
         words = " ".join((text or "").split())
-        for secret in sorted(filter(None, secrets), key=len, reverse=True):
+        for secret in sorted(
+            {s for s in secrets if s and isinstance(s, str)}, key=len, reverse=True
+        ):
             words = words.replace(secret, "***")
         return words[:limit]
 
     def write(self, vals):
-        """The one door of the words of an error: whoever writes `error_message`, the pull of Odoo for the INBOX as well as the pull of the folders, gets them cleaned (`_words`)."""
+        """The one door of the error of a server: whoever writes `error_date` or `error_message`, the pull of Odoo for the INBOX as well as the pull of the folders, passes here.
+
+        The words are cleaned (`_words`) by the secrets the server holds and the
+        ones written with them. While Odoo reads the INBOX of servers whose folders
+        were refused in the same pass (`fetchmail_refused_servers`, ids), it cannot
+        take their error away: what it clears is the error of a pass in which every
+        folder was read.
+        """
+        held = self.env.context.get("fetchmail_refused_servers")
+        if held and any(key in vals and not vals[key] for key in ERROR_FIELDS):
+            kept = self.filtered(lambda server: server.id in held)
+            if kept:
+                rest = {
+                    key: value
+                    for key, value in vals.items()
+                    if key not in ERROR_FIELDS or value
+                }
+                for part, values in ((kept, rest), (self - kept, vals)):
+                    if part and values:
+                        part._write_words_cleaned(values)
+                return True
+        return self._write_words_cleaned(vals)
+
+    def _write_words_cleaned(self, vals):
         if vals.get("error_message"):
             for server in self:
                 super(FetchmailServer, server).write(
-                    {**vals, "error_message": server._words(vals["error_message"])}
+                    {
+                        **vals,
+                        "error_message": server._words(
+                            vals["error_message"], incoming=vals
+                        ),
+                    }
                 )
             return True
         return super().write(vals)
@@ -126,9 +167,7 @@ class FetchmailServer(models.Model):
         """
         self.ensure_one()
         if not self.error_date:
-            self.error_date = self.env.context.get(
-                "fetchmail_first_error"
-            ) or fields.Datetime.now()
+            self.error_date = fields.Datetime.now()
             self.error_message = exception_to_unicode(error)
         if self.error_date < fields.Datetime.now() - MAIL_SERVER_DEACTIVATE_TIME:
             self.set_draft()
@@ -158,17 +197,18 @@ class FetchmailServer(models.Model):
         folders_only = self.filtered("folders_only")
         plain = self - folders_only
         result_exception = None
-        # Odoo takes the error away when the INBOX is read. A folder that is refused
-        # writes it again, and its first moment is the one it had before.
-        first_errors = {server.id: server.error_date for server in plain}
-        if plain:
-            result_exception = super(FetchmailServer, plain)._fetch_mail(
-                batch_limit=batch_limit
-            )
+        # The folders are read before Odoo reads the INBOX. A refusal is then in the
+        # database when Odoo clears the error of the INBOX, and the first call of
+        # Odoo commits it (`_commit_progress`) before any server is read; the clearing
+        # of a server whose folders were refused is not let through (`write`).
+        refused = self.env["fetchmail.server"]
         for server in self:
-            server.folder_ids.with_context(
-                fetchmail_first_error=first_errors.get(server.id)
-            ).fetch_mail()
+            refused |= server.folder_ids._pull()
+        if plain:
+            result_exception = super(
+                FetchmailServer,
+                plain.with_context(fetchmail_refused_servers=frozenset(refused.ids)),
+            )._fetch_mail(batch_limit=batch_limit)
         folders_only.with_context(fetchmail_cron_running=True).write(
             {"date": fields.Datetime.now()}
         )

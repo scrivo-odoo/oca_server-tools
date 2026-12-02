@@ -152,6 +152,12 @@ class TestRefusalIsWrittenOnTheServer(TransactionCase):
         except Exception as error:  # noqa: BLE001
             self.fail(f"the pull raised {error!r}: what went wrong while the connection was closed came out of it, and the refusals and the servers after it were lost")
 
+    def assertTransactionUsable(self):
+        try:
+            self.cr.execute("SELECT 1")
+        except Exception as error:  # noqa: BLE001
+            self.fail(f"a database error that was caught left the transaction unusable: {error!r}")
+
     def refused(self, error=None):
         return error or UserError(f"{WORDS} for {PASSWORD}")
 
@@ -419,6 +425,97 @@ class TestRefusalIsWrittenOnTheServer(TransactionCase):
         with self.pulling(connect=broken, retrieve=ConnectionError("folder cut")), patch.object(CoreFetchmailServer, "_fetch_mail", inbox_read):
             self.pull_quietly(server)
         self.assertEqual(self.written(server)[0], first, "Odoo cleared the error after the INBOX and a folder that failed twice did not put it back")
+
+    # ---- what the door sees, a database error that is real, the order for a server that Odoo pulls too
+
+    def test_a_new_secret_that_is_written_in_the_same_write_as_the_words_is_not_left_in_them(self):
+        secret = "a-brand-new-password-that-must-not-leave"
+        server = self.server("new_secret")
+        server.write({"password": secret, "error_message": f"{WORDS}\nfor {secret}"})
+        words = self.written(server)[1]
+        self.assertNotIn(secret, words, "the door cleaned by the old password and left the one written with the words")
+        self.assertIn("Invalid credentials", words)
+        self.assertEqual(len(words.splitlines()), 1)
+        sudoed = self.server("new_secret_sudo")
+        sudoed.sudo().write({"password": secret + "-2", "error_message": f"{WORDS} for {secret}-2"})
+        self.assertNotIn(secret + "-2", self.written(sudoed)[1])
+        one, two = self.server("new_secret_one"), self.server("new_secret_two")
+        (one | two).write({"password": secret + "-3", "error_message": f"{WORDS} for {secret}-3"})
+        for record in (one, two):
+            self.assertNotIn(secret + "-3", self.written(record)[1])
+
+    def test_a_new_token_that_is_written_in_the_same_write_as_the_words_is_not_left_in_them(self):
+        names = [n for n in self.env["fetchmail.server"]._fields if n.endswith("_token")]
+        if not names:
+            self.skipTest("no server type of this database holds a token")
+        token = "a-brand-new-token-that-must-not-leave"
+        server = self.server("new_token")
+        server.sudo().write({names[0]: token, "error_message": f"{WORDS} for {token}"})
+        self.assertNotIn(token, self.written(server)[1])
+
+    def test_a_database_error_while_a_refusal_is_written_does_not_stop_the_others_and_leaves_the_transaction_usable(self):
+        first, second = self.server("db_error_write_first"), self.server("db_error_write_second")
+        original = self.registry["fetchmail.server"]._record_refusal
+
+        def record(server, error):
+            if server == first:
+                self.env.cr.execute("SELECT 1/0")   # a real error of PostgreSQL: the transaction is aborted until it is taken back to a savepoint
+            return original(server, error)
+
+        with self.pulling(connect=self.refused()), patch.object(self.registry["fetchmail.server"], "_record_refusal", record):
+            self.pull_quietly(first, second)
+        self.assertTransactionUsable()
+        self.assertTrue(self.written(second)[0], "the refusal of the server after the one whose write failed in the database was not written")
+
+    def test_a_database_error_while_a_folder_is_read_is_written_and_does_not_stop_the_others(self):
+        first, second = self.server("db_error_read_first"), self.server("db_error_read_second")
+        read = []
+
+        def retrieve(folder):
+            if folder.server_id == first:
+                self.env.cr.execute("SELECT 1/0")   # a real error of PostgreSQL in the middle of the reading
+            read.append(folder.server_id.name)
+
+        with self.pulling(retrieve=retrieve):
+            self.pull_quietly(first, second)
+        self.assertTransactionUsable()
+        self.assertTrue(self.written(first)[0], "the error of the database while the folder was read is not written on the server")
+        self.assertEqual(read, ["db_error_read_second"], "the server after the one whose reading failed in the database was not read")
+        self.assertEqual(self.written(second), (False, False))
+
+    def test_a_refused_folder_of_a_server_that_odoo_pulls_is_in_the_database_before_odoo_begins_the_inbox_and_the_clearing_of_odoo_does_not_take_it_away(self):
+        server = self.server("folders_before_inbox", folders_only=False)
+        at_entry = []
+
+        def inbox_read(servers, batch_limit=50):
+            at_entry.append(servers.error_date)
+            servers.write({"error_date": False, "error_message": False})   # what Odoo does when the INBOX is read
+
+        with self.pulling(connect=self.refused()), patch.object(CoreFetchmailServer, "_fetch_mail", inbox_read):
+            self.pull_quietly(server)
+        self.assertTrue(at_entry and at_entry[0], "the refusal of the folder was not in the database when Odoo began the INBOX: the folders are read after it")
+        self.assertTrue(self.written(server)[0], "the clearing of Odoo took the refusal of the folder away")
+
+    def test_the_clearing_of_odoo_goes_through_when_no_folder_of_the_server_was_refused(self):
+        server = self.server(
+            "clearing_goes_through",
+            folders_only=False,
+            error_date=fields.Datetime.now() - timedelta(days=1),
+            error_message="a refusal of a past pass",
+        )
+
+        def inbox_read(servers, batch_limit=50):
+            servers.write({"error_date": False, "error_message": False})
+
+        with self.pulling(), patch.object(CoreFetchmailServer, "_fetch_mail", inbox_read):
+            self.pull_quietly(server)
+        self.assertEqual(self.written(server), (False, False), "the error of a past pass stayed though every folder was read and Odoo cleared it")
+
+    def test_a_refused_folder_of_a_server_that_odoo_did_not_reach_in_its_time_keeps_its_error(self):
+        server = self.server("odoo_out_of_time", folders_only=False)
+        with self.pulling(connect=self.refused()), patch.object(CoreFetchmailServer, "_fetch_mail", lambda servers, batch_limit=50: None):
+            self.pull_quietly(server)
+        self.assertTrue(self.written(server)[0], "the refusal of the folder was lost when Odoo did not reach the server")
 
     # ---- what a person asks is not a pass
 
