@@ -253,7 +253,15 @@ class FetchmailServerFolder(models.Model):
         """Retrieve all mails for IMAP folders.
 
         We will use a separate connection for each folder.
+
+        A folder that cannot be reached or read does not stop the others, and the
+        pull does not raise. The refusal is written on the server, where a person
+        looks for it (`_record_refusal`), and taken away again when every folder of
+        a server that is read by its folders only has been read
+        (`_clear_refusal`).
         """
+        refused = {}  # server -> the first error of this pull
+        read = self.browse()
         for this in self:
             if not this.active or this.state != "done":
                 continue
@@ -264,7 +272,7 @@ class FetchmailServerFolder(models.Model):
                 this.check_imap_archive_folder(connection)
                 this.retrieve_imap_folder(connection)
                 connection.close()
-            except Exception:
+            except Exception as error:
                 _logger.error(
                     (
                         "General failure when trying to connect to"
@@ -276,9 +284,20 @@ class FetchmailServerFolder(models.Model):
                     },
                     exc_info=True,
                 )
+                refused.setdefault(this.server_id, error)
+            else:
+                read |= this
             finally:
                 if connection:
                     connection.logout()
+        for server, error in refused.items():
+            server._record_refusal(error)
+        for server in read.server_id:
+            if server not in refused and not (
+                server.folder_ids.filtered(lambda f: f.active and f.state == "done")
+                - read
+            ):
+                server._clear_refusal()
 
     def check_imap_archive_folder(self, connection):
         """If archive folder specified, check existance and create when needed."""

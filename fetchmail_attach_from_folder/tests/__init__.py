@@ -10,3 +10,4 @@ from . import test_match_algorithms
 from . import test_pull_leaves_mailbox
 from . import test_wizard_on_real_folder
 from . import test_server_form
+from . import test_refusal_is_written_on_the_server

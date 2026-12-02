@@ -5,6 +5,9 @@ import re
 
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError
+from odoo.tools import exception_to_unicode
+
+from odoo.addons.mail.models.fetchmail import MAIL_SERVER_DEACTIVATE_TIME
 
 _logger = logging.getLogger(__name__)
 
@@ -71,6 +74,55 @@ class FetchmailServer(models.Model):
         self.state = "draft"
         return result
 
+    def _words_of(self, error, limit=300):
+        """The words of an error as one short line, without a secret of the server.
+
+        The password and every token of the server (a field named `*_token`) are
+        replaced: a mailbox may repeat what it was given in its refusal.
+        """
+        self.ensure_one()
+        server = self.sudo()
+        secrets = [
+            server[name]
+            for name, field in server._fields.items()
+            if field.type == "char" and (name == "password" or name.endswith("_token"))
+        ]
+        words = " ".join(exception_to_unicode(error).split())
+        for secret in sorted(filter(None, secrets), key=len, reverse=True):
+            words = words.replace(secret, "***")
+        return words[:limit]
+
+    def _record_refusal(self, error):
+        """Write a refusal of the pull of the folders on the server, as Odoo does for the INBOX.
+
+        The first moment of the error is written once. An error that has lasted
+        longer than MAIL_SERVER_DEACTIVATE_TIME stops the server and tells the
+        administrator.
+        """
+        self.ensure_one()
+        if not self.error_date:
+            self.error_date = self.env.context.get(
+                "fetchmail_first_error"
+            ) or fields.Datetime.now()
+            self.error_message = self._words_of(error)
+        if self.error_date < fields.Datetime.now() - MAIL_SERVER_DEACTIVATE_TIME:
+            self.set_draft()
+            self.env["ir.cron"]._notify_admin(
+                "Deactivating fetchmail %s server %s (too many failures)"
+                % (self.server_type, self.name)
+            )
+
+    def _clear_refusal(self):
+        """Take the error away from a server that is read by its folders only.
+
+        A server that Odoo pulls too keeps what it holds: Odoo takes away the error
+        of its INBOX, and an error written by a folder is taken away with it.
+        """
+        self.ensure_one()
+        if self.folders_only and (self.error_date or self.error_message):
+            self.error_date = False
+            self.error_message = False
+
     def _fetch_mail(self, batch_limit=50):
         """Pull the INBOX of the servers Odoo pulls and the folders of every server.
 
@@ -81,12 +133,17 @@ class FetchmailServer(models.Model):
         folders_only = self.filtered("folders_only")
         plain = self - folders_only
         result_exception = None
+        # Odoo takes the error away when the INBOX is read. A folder that is refused
+        # writes it again, and its first moment is the one it had before.
+        first_errors = {server.id: server.error_date for server in plain}
         if plain:
             result_exception = super(FetchmailServer, plain)._fetch_mail(
                 batch_limit=batch_limit
             )
         for server in self:
-            server.folder_ids.fetch_mail()
+            server.folder_ids.with_context(
+                fetchmail_first_error=first_errors.get(server.id)
+            ).fetch_mail()
         folders_only.with_context(fetchmail_cron_running=True).write(
             {"date": fields.Datetime.now()}
         )
