@@ -467,7 +467,8 @@ class TestRefusalIsWrittenOnTheServer(TransactionCase):
         self.assertTransactionUsable()
         self.assertTrue(self.written(second)[0], "the refusal of the server after the one whose write failed in the database was not written")
 
-    def test_a_database_error_while_a_folder_is_read_is_written_and_does_not_stop_the_others(self):
+    def test_a_database_error_while_a_folder_is_read_is_written_and_stops_the_pass(self):
+        """An error of the database stops the pass: the server it hit is refused, the servers after it are not read and not refused, and the transaction is usable."""
         first, second = self.server("db_error_read_first"), self.server("db_error_read_second")
         read = []
 
@@ -480,8 +481,8 @@ class TestRefusalIsWrittenOnTheServer(TransactionCase):
             self.pull_quietly(first, second)
         self.assertTransactionUsable()
         self.assertTrue(self.written(first)[0], "the error of the database while the folder was read is not written on the server")
-        self.assertEqual(read, ["db_error_read_second"], "the server after the one whose reading failed in the database was not read")
-        self.assertEqual(self.written(second), (False, False))
+        self.assertEqual(read, [], "the pass went on after an error of the database")
+        self.assertEqual(self.written(second), (False, False), "a server the pass never reached was refused")
 
     def test_a_refused_folder_of_a_server_that_odoo_pulls_is_in_the_database_before_odoo_begins_the_inbox_and_the_clearing_of_odoo_does_not_take_it_away(self):
         server = self.server("folders_before_inbox", folders_only=False)

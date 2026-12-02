@@ -66,6 +66,15 @@ class FetchmailServer(models.Model):
         help="Enable this option to ignore the default IMAP inbox processing and "
         "retrieve emails only from the specified folders.",
     )
+    read_date = fields.Datetime(
+        string="Last read",
+        readonly=True,
+        copy=False,
+        help="When every confirmed folder of the server was last read to its end and "
+        "accepted, in one pass. Written only for a server that is read by its folders "
+        "only: for any other server nothing says its INBOX was read to its end. "
+        "The last fetch date of Odoo is the last attempt, not this.",
+    )
     # Below existing fields, that are modified by this module.
     object_id = fields.Many2one(required=False)  # comodel_name='ir.model'
     server_type = fields.Selection(default="imap")
@@ -106,22 +115,24 @@ class FetchmailServer(models.Model):
         return words[:limit]
 
     def write(self, vals):
-        """The one door of the error of a server: whoever writes `error_date` or `error_message`, the pull of Odoo for the INBOX as well as the pull of the folders, passes here.
+        """The one door of the error of a server and of the moment it was read: whoever writes `error_date`, `error_message` or `read_date`, the pull of Odoo for the INBOX as well as the pull of the folders, passes here.
 
         The words are cleaned (`_words`) by the secrets the server holds and the
-        ones written with them. While Odoo reads the INBOX of servers whose folders
-        were refused in the same pass (`fetchmail_refused_servers`, ids), it cannot
-        take their error away: what it clears is the error of a pass in which every
-        folder was read.
+        ones written with them. A pass puts `fetchmail_held_servers` (ids, possibly
+        none) in the context: the servers named there had a folder that was not read to
+        its end and accepted, so what Odoo clears after reading their INBOX stays, and
+        so does their moment of reading. `read_date` is written only inside a pass.
         """
-        held = self.env.context.get("fetchmail_refused_servers")
-        if held and any(key in vals and not vals[key] for key in ERROR_FIELDS):
-            kept = self.filtered(lambda server: server.id in held)
+        held = self.env.context.get("fetchmail_held_servers")
+        clears = any(key in vals and not vals[key] for key in ERROR_FIELDS)
+        stamps = bool(vals.get("read_date"))
+        if (held is not None and clears) or stamps:
+            kept = self.filtered(lambda server: held is None or server.id in held)
             if kept:
                 rest = {
                     key: value
                     for key, value in vals.items()
-                    if key not in ERROR_FIELDS or value
+                    if key != "read_date" and (key not in ERROR_FIELDS or value)
                 }
                 for part, values in ((kept, rest), (self - kept, vals)):
                     if part and values:
@@ -187,29 +198,47 @@ class FetchmailServer(models.Model):
             self.error_date = False
             self.error_message = False
 
+    def _mark_read(self):
+        """Say that every confirmed folder of a server that is read by its folders only was read to its end.
+
+        Called by a pass for a server none of whose folders is held (see `write`).
+        A server that Odoo reads the INBOX of is not told read: nothing says its
+        INBOX was read to its end (a mail may fail, a batch limit may cut it), and
+        `date` of Odoo is written whatever came of it.
+        """
+        self.ensure_one()
+        if self.folders_only:
+            self.write({"read_date": fields.Datetime.now()})
+
     def _fetch_mail(self, batch_limit=50):
         """Pull the INBOX of the servers Odoo pulls and the folders of every server.
 
         A server marked "folders only" is not handed to Odoo at all: its INBOX is
         neither read nor marked as seen and none of its mail is routed. The scheduled
         pull and the button of the server both come through here.
+
+        The folders of all the servers are one pass (`fetchmail.server.folder._pull`).
+        It goes before Odoo reads the INBOX: a refusal is then in the database when
+        Odoo clears the error of the INBOX, and the first call of Odoo commits it
+        (`_commit_progress`) before any server is read. The servers the pass says are
+        held (a folder not read to its end and accepted) keep their error whatever
+        Odoo clears. The last attempt (`date`) is written for the servers the pass
+        reached.
         """
         folders_only = self.filtered("folders_only")
         plain = self - folders_only
         result_exception = None
-        # The folders are read before Odoo reads the INBOX. A refusal is then in the
-        # database when Odoo clears the error of the INBOX, and the first call of
-        # Odoo commits it (`_commit_progress`) before any server is read; the clearing
-        # of a server whose folders were refused is not let through (`write`).
-        refused = self.env["fetchmail.server"]
-        for server in self:
-            refused |= server.folder_ids._pull()
+        folders = self.env["fetchmail.server.folder"].union(
+            *[server.folder_ids for server in self]
+        )
+        passed = folders._pull()
         if plain:
             result_exception = super(
                 FetchmailServer,
-                plain.with_context(fetchmail_refused_servers=frozenset(refused.ids)),
+                plain.with_context(fetchmail_held_servers=passed.held),
             )._fetch_mail(batch_limit=batch_limit)
-        folders_only.with_context(fetchmail_cron_running=True).write(
+        reached = folders_only.filtered(lambda server: server.id not in passed.skipped)
+        reached.with_context(fetchmail_cron_running=True).write(
             {"date": fields.Datetime.now()}
         )
         return result_exception
