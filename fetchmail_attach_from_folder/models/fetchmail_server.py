@@ -157,24 +157,27 @@ class FetchmailServer(models.Model):
             return True
         return super().write(vals)
 
-    @api.model_create_multi
-    def create(self, vals_list):
-        """The guarded fields of a new server are written after it is made, through the door above.
+    def _create(self, data_list):
+        """The one place through which every value of a record that is made passes: the door of the guarded fields.
 
-        What reaches the database for `error_date`, `error_message` and `read_date` is
-        judged by one rule, whether the server is made or changed: the words never hold
-        a secret, and the moment of reading comes with a pass and with nothing else.
+        `create` completes the values it is given with the defaults of the context
+        (`default_<field>`), of `ir.default` and of the field, and hands the result to
+        `_create`, which inserts it as it is. The guarded fields are taken out here, so
+        none of them is inserted, and are written once the record is there, through
+        `write`: the words never hold a secret, and the moment of reading comes with a
+        pass and with nothing else, whether the value was given or came as a default,
+        for one record or for many. Nothing is committed between the insert and the
+        write, and the insert never carries the value.
         """
         given = [
-            {key: value for key, value in vals.items() if key in GUARDED_FIELDS}
-            for vals in vals_list
+            {
+                name: data["stored"].pop(name)
+                for name in GUARDED_FIELDS
+                if name in data["stored"]
+            }
+            for data in data_list
         ]
-        servers = super().create(
-            [
-                {key: value for key, value in vals.items() if key not in GUARDED_FIELDS}
-                for vals in vals_list
-            ]
-        )
+        servers = super()._create(data_list)
         for server, values in zip(servers, given):
             if values:
                 server.write(values)
