@@ -26,8 +26,18 @@ MAILS_NOT_TAKEN_WORDS = (
 )
 
 
-Pass = namedtuple("Pass", ["held", "skipped"])
-Pass.__doc__ = """What a pass says to its caller. `held`: ids of the servers whose folders were not all read to their end and accepted, so that nothing may take their error away. `skipped`: ids of the servers the walk never reached because of an error of the database."""
+# Seconds the job of the cron must have left for the pass to start a folder or a mail. The pass is fixed after every mail, so a kill costs the mail it was on; this keeps it from starting what it
+# cannot finish. One call to the mailbox that is already going can still take MAIL_TIMEOUT (60 s) of the core: that is the mail a kill takes back, no more.
+STOP_BEFORE = 10.0
+
+Pass = namedtuple("Pass", ["held", "skipped", "unfinished"], defaults=[frozenset()])
+Pass.__doc__ = """What a pass says to its caller. `held`: ids of the servers whose folders were not all read to their end and accepted, or never reached, so that nothing may take their error away. `skipped`: ids of the servers the walk never tried (an error of the database, or no time left). `unfinished`: ids of the servers whose folders were reached and read well but left before their end because the job had no time left."""
+
+
+class MailsNotTaken(int):
+    """The number of mails of a folder that raised, as before; `unfinished` says the folder was left before its end because the job had no time left."""
+
+    unfinished = False
 
 
 class FetchmailServerFolder(models.Model):
@@ -285,17 +295,31 @@ class FetchmailServerFolder(models.Model):
         other and cannot lose one that was caught before it: the refusals are
         written when the walk ends, whatever ended it (`_settle`).
 
-        The whole walk stands in one point of the transaction (`cr.savepoint()`).
-        An error of the database stops it: PostgreSQL aborts the transaction, and
-        every later query of the pass would fail. The pass goes back to the point,
-        which takes back what the pass wrote and nothing the caller wrote before
-        it; the refusals are written and the transaction is fixed, so that the
-        refusal outlives whatever the caller does next. The servers after the one
-        that failed were not reached and are not refused: their mailbox did not
-        answer wrongly. A pass that goes well fixes nothing; the caller does.
+        There are two ways a pass runs.
+
+        A caller that owns its transaction (the button of a folder, a test) gets the pass in
+        one point of its transaction (`cr.savepoint()`) and fixes nothing: the caller does.
+        An error of the database stops the pass: PostgreSQL aborts the transaction, and
+        every later query of the pass would fail. The pass goes back to the point, which
+        takes back what the pass wrote and nothing the caller wrote before it; the refusals
+        are written and the transaction is fixed, so that the refusal outlives whatever the
+        caller does next. The servers after the one that failed were not reached and are not
+        refused: their mailbox did not answer wrongly.
+
+        In the job of the cron (`ir_cron_progress_id` in the context) the transaction is the
+        job's own, and the pass fixes it after every mail (`_progress`), as the core of Odoo
+        does for the mails of a plain server, with the cursor of the folder, so a pass that
+        is killed or that runs out of time loses the mail it was on and no more. An error of
+        the database takes back the mail it happened on and stops the pass. The folders that
+        have a cursor are read first: a folder without one reads from its start at every pass
+        and must not take the time of the others. When the job has no time left the pass stops
+        between two mails, or before the next folder: a folder left before its end is neither
+        refused nor read to its end (`unfinished`), a folder not started is not reached.
         """
         cr = self.env.cr
+        cron = self._in_the_job()
         folders = self.filtered(lambda folder: folder.active and folder.state == "done")
+        folders = folders.sorted(key=lambda folder: not folder.fetch_new_uids_only)
         # What a refusal needs is taken before any work, while the transaction is whole:
         # after an error of the database nothing is read from the books until it is taken back.
         plan = [
@@ -307,16 +331,20 @@ class FetchmailServerFolder(models.Model):
         }
         refused = {}  # server id -> the first error of this pass
         read = set()  # ids of the folders read to their end and accepted
+        left = set()  # ids of the folders read well and left before their end: the job had no time
         started = set()  # ids of the servers a folder of which was tried
         stopped = False
         last_server = None
-        savepoint = cr.savepoint()
+        savepoint = None if cron else cr.savepoint()
         try:
             for folder_id, server_id, server_type, server_name in plan:
+                if self._progress(0) < STOP_BEFORE:
+                    break
                 folder = self.browse(folder_id)
                 started.add(server_id)
                 last_server = server_id
                 connection = None
+                out_of_time = False
                 try:
                     # New connection per folder
                     connection = folder.server_id._connect__()
@@ -332,8 +360,11 @@ class FetchmailServerFolder(models.Model):
                     self._log_refused(server_type, server_name)
                     refused.setdefault(server_id, error)
                 else:
+                    out_of_time = bool(getattr(failed_mails, "unfinished", False))
                     if failed_mails:
                         refused.setdefault(server_id, UserError(MAILS_NOT_TAKEN_WORDS % failed_mails))
+                    elif out_of_time:
+                        left.add(folder_id)
                     else:
                         read.add(folder_id)
                 finally:
@@ -341,19 +372,39 @@ class FetchmailServerFolder(models.Model):
                     if closed:
                         refused.setdefault(server_id, closed)
                         read.discard(folder_id)
+                        left.discard(folder_id)
+                if out_of_time:
+                    break
         finally:
+            if cron and stopped:
+                cr.rollback()  # what was fixed stays; the mail the error happened on goes
             stopped = self._close_point(savepoint, stopped, refused, last_server)
             if stopped:
                 held = set(confirmed)
-                skipped = set(confirmed) - started
+                unfinished = set()
             else:
-                held = set(refused) | {sid for sid, ids in confirmed.items() if ids - read}
-                skipped = set()
-            self._settle(refused, confirmed, held, stopped)
+                held = set(refused) | {sid for sid, ids in confirmed.items() if ids - read - left}
+                unfinished = {sid for sid, ids in confirmed.items() if sid not in held and ids & left}
+            skipped = set(confirmed) - started
+            self._settle(refused, confirmed, held, stopped, unfinished)
             if stopped:
                 # the refusals outlive whatever the caller does next
                 cr.commit()
-        return Pass(frozenset(held), frozenset(skipped))
+        return Pass(frozenset(held), frozenset(skipped), frozenset(unfinished))
+
+    def _progress(self, processed=1):
+        """Seconds the job of the cron has left once what the pass did is fixed.
+
+        In the job the transaction is fixed (`ir.cron._commit_progress`, which the core of Odoo calls after every mail of a plain server too) and the answer is what the job has left. Anywhere
+        else nothing is fixed and there is no limit: the caller owns its transaction, and what it wrote before the pass is not the pass's to fix.
+        """
+        if not self._in_the_job():
+            return float("inf")
+        return self.env["ir.cron"]._commit_progress(processed)
+
+    def _in_the_job(self):
+        """Whether the pass runs in the job of the cron, which owns its transaction (the cron puts `ir_cron_progress_id` in the context), and not in the transaction of a caller."""
+        return bool(self.env.context.get("ir_cron_progress_id"))
 
     @staticmethod
     def _close_point(savepoint, stopped, refused, last_server):
@@ -362,7 +413,11 @@ class FetchmailServerFolder(models.Model):
         A point whose transaction was aborted by an error of the database that
         something on the way caught cannot be released: it is taken back, as an
         error of the database that stopped the pass, for the server last tried.
+        In the job of the cron there is no point (the pass fixes as it goes): an error of the
+        database takes back what was not fixed, the mail it happened on.
         """
+        if savepoint is None:
+            return stopped
         if stopped:
             savepoint.close(rollback=True)
             return True
@@ -399,8 +454,8 @@ class FetchmailServerFolder(models.Model):
             return error
         return None
 
-    def _settle(self, refused, confirmed, held, stopped):
-        """Write what the pass found on the servers: the refusals, and, for a server none of whose folders is held, the end of its error and the moment it was read. A server whose write fails, in Python or in the database, does not stop the writes of the others."""
+    def _settle(self, refused, confirmed, held, stopped, unfinished=()):
+        """Write what the pass found on the servers: the refusals, and, for a server none of whose folders is held, the end of its error and either the moment it was read or, when a folder was left before its end for want of time, the moment of that (`unfinished`). A server whose write fails, in Python or in the database, does not stop the writes of the others."""
         servers = self.env["fetchmail.server"]
         for server_id, error in refused.items():
             server = servers.browse(server_id)
@@ -419,7 +474,10 @@ class FetchmailServerFolder(models.Model):
             try:
                 with server.env.cr.savepoint():
                     server._clear_refusal()
-                    server._mark_read()
+                    if server_id in unfinished:
+                        server._mark_unfinished()
+                    else:
+                        server._mark_read()
             except Exception:
                 _logger.exception(
                     "Failed to take the error away from server %s.", server_id
@@ -516,7 +574,8 @@ class FetchmailServerFolder(models.Model):
         remembered the folder is read as usual, for the first time.
 
         Returns the number of mails that raised: the folder was not read to its
-        end when it is not zero. A mail that matches nothing, or that the books hold
+        end when it is not zero, or when `unfinished` of the answer is true (the job of the
+        cron had no time left: the folder is left between two mails). A mail that matches nothing, or that the books hold
         already, is an ordinary outcome and does not count. An error of the
         database in the point of a mail is not caught: it stops the pass.
         """
@@ -542,7 +601,8 @@ class FetchmailServerFolder(models.Model):
         done_uids = []  # the unbroken run of mail taken, up to the first that failed
         failed = False
         failed_mails = 0
-        for message_uid in uids:
+        out_of_time = False
+        for position, message_uid in enumerate(uids, 1):
             # We will accept exceptions for single messages
             try:
                 self.env.cr.execute("savepoint apply_matching")
@@ -561,9 +621,18 @@ class FetchmailServerFolder(models.Model):
                     "Failed to fetch mail %(message_uid)s from server %(server)s",
                     {"message_uid": message_uid, "server": self.server_id.name},
                 )
+            # What this mail did is fixed together with the cursor (in the job of the cron; see `_pull`), so
+            # that a kill, or the end of the time of the job, takes back no mail that was taken before it.
+            if self._in_the_job() and self.fetch_new_uids_only:
+                self._remember_uids(uid_validity, was_new, done_uids)
+            if self._progress(1) < STOP_BEFORE and position < len(uids):
+                out_of_time = True
+                break
         if self.fetch_new_uids_only:
             self._remember_uids(uid_validity, was_new, done_uids)
-        return failed_mails
+        taken = MailsNotTaken(failed_mails)
+        taken.unfinished = out_of_time
+        return taken
 
     def get_message_uids(self, connection, criteria):
         """Return imap ids of messages to process"""
