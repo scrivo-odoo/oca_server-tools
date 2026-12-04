@@ -546,19 +546,40 @@
      "fetch",
      "S1",
      "1",
-     "(RFC822)"
+     "(BODY.PEEK[])"
+    ],
+    [
+     "store",
+     "S1",
+     "1",
+     "+FLAGS",
+     "\\Seen"
     ],
     [
      "fetch",
      "S1",
      "2",
-     "(RFC822)"
+     "(BODY.PEEK[])"
+    ],
+    [
+     "store",
+     "S1",
+     "2",
+     "+FLAGS",
+     "\\Seen"
     ],
     [
      "fetch",
      "S1",
      "3",
-     "(RFC822)"
+     "(BODY.PEEK[])"
+    ],
+    [
+     "store",
+     "S1",
+     "3",
+     "+FLAGS",
+     "\\Seen"
     ],
     [
      "close",

@@ -728,7 +728,8 @@ class TestThePassDoesToTheMailboxWhatItDidBefore(PassCase):
     The data of `data_pull_as_before.json` was taken by running these same scenarios on the
     module as it stood at the sha it names (without this change), in a copy of its own. Where the
     change is meant to differ (a database error stops the pass), the expectation is written in
-    the test and not taken from that file.
+    the test and not taken from that file. The scenario `seen_on_fetch` is the one exception in the file: it was taken again when a pass began to fetch a mail without marking it
+    seen and to mark it after it was taken in (a mail that fails, or that is refused, stays unseen); its commands differ, the flags of the mailbox and the books at the end are the same.
     """
 
     def run_scenario(self, options, folders=("S1",), db_error=None):

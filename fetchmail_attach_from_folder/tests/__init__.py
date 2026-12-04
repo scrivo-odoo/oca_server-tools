@@ -14,3 +14,4 @@ from . import test_refusal_is_written_on_the_server
 from . import test_one_pass_one_transaction
 from . import test_the_door_of_the_three_fields
 from . import test_a_pass_keeps_its_progress
+from . import test_an_unparsed_mail_does_not_hold_the_cursor

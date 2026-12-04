@@ -68,8 +68,29 @@ pull, with nothing remembered yet, reads the folder as usual. A mail that
 fails stops the run before it and is read again by the next pull. A mail that
 always fails therefore holds the cursor, and the folder is read from that mail
 on every pull, the mail after it too (it is not attached twice) until the mail is
-dealt with: removed from the folder, or the cause of its failure removed. The
-option is off by default, and `Attach Mail Manually` does not use it.
+dealt with: removed from the folder, or the cause of its failure removed. The one
+exception is a mail that cannot be read because there is no reader for it (a
+part of a type no content handler is registered for, or a charset no codec is
+registered for): it fails at every pull, and the run does not stop before it.
+The pull passes it to `_keep_unparsed_mail` (which by default only logs; inherit
+it to keep the mail where people look) and the cursor goes past it. A pull does
+not change the flags of a mail it passes this way (it fetches with
+`BODY.PEEK[]` and sends the mailbox no command for it afterwards): a mail that
+was unseen stays unseen and a mail that was seen stays seen. A mail that is
+taken in is marked as `Mark email as seen` says. A reader can appear
+later, with a new image or, for the few charsets that libraries of the image
+register only when they are first imported, in a process that is already
+running. The pull does not take such a mail again: attach it with `Attach Mail
+Manually` once the reader is there. Any other failure, including memory, access,
+database and network errors and any parse failure that is not one of these two,
+holds the cursor as before. The option is off by default, and `Attach Mail
+Manually` does not use it.
+
+A pull fetches a mail without marking it seen. `Mark email as seen`:
+`Immediately on Fetch` marks it after the mail was taken in, as `After
+Processing` does, so a mail that failed, or that was passed as one that cannot be
+read, keeps the flag it had, and a failed mail that was unseen is read again by
+`Fetch Unseen Only`.
 
 The scheduled action `Mail: Fetchmail Service` pulls the folders of every
 confirmed server, and so does `Fetch Now` on the server.
