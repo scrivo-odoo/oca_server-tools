@@ -68,8 +68,18 @@ pull, with nothing remembered yet, reads the folder as usual. A mail that
 fails stops the run before it and is read again by the next pull. A mail that
 always fails therefore holds the cursor, and the folder is read from that mail
 on every pull, the mail after it too (it is not attached twice) until the mail is
-dealt with: removed from the folder, or the cause of its failure removed. The
-option is off by default, and `Attach Mail Manually` does not use it.
+dealt with: removed from the folder, or the cause of its failure removed. The one
+exception is a mail that cannot be parsed: parsing takes the bytes of the mail
+and nothing else, so it fails at every pull, and the run does not stop before
+it. The pull writes it down (`_keep_unparsed_mail`, which by default only logs;
+inherit it to keep the mail where people look) and the cursor goes past it. The
+mail stays in the mailbox as it was. The option is off by default, and
+`Attach Mail Manually` does not use it.
+
+A pull fetches a mail without marking it seen. `Mark email as seen`:
+`Immediately on Fetch` marks it after the mail was taken in, as `After
+Processing` does, so a mail that failed, or that was written down as one that
+cannot be parsed, is still unseen and `Fetch Unseen Only` reads it again.
 
 The scheduled action `Mail: Fetchmail Service` pulls the folders of every
 confirmed server, and so does `Fetch Now` on the server.

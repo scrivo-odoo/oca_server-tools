@@ -576,7 +576,8 @@ class FetchmailServerFolder(models.Model):
         Returns the number of mails that raised: the folder was not read to its
         end when it is not zero, or when `unfinished` of the answer is true (the job of the
         cron had no time left: the folder is left between two mails). A mail that matches nothing, or that the books hold
-        already, is an ordinary outcome and does not count. An error of the
+        already, is an ordinary outcome and does not count. Nor does a mail that cannot be parsed: it is written down
+        (`_keep_unparsed_mail`) and the cursor goes past it (`_pass_over_unparsed_mail`). An error of the
         database in the point of a mail is not caught: it stops the pass.
         """
         self.ensure_one()
@@ -615,12 +616,16 @@ class FetchmailServerFolder(models.Model):
                 if isinstance(error, psycopg2.Error):
                     # the books could not take it: the pass stops (see `_pull`)
                     raise
-                failed = True
-                failed_mails += 1
-                _logger.exception(
-                    "Failed to fetch mail %(message_uid)s from server %(server)s",
-                    {"message_uid": message_uid, "server": self.server_id.name},
-                )
+                if self._pass_over_unparsed_mail(connection, message_uid, error):
+                    if not failed:
+                        done_uids.append(message_uid)
+                else:
+                    failed = True
+                    failed_mails += 1
+                    _logger.exception(
+                        "Failed to fetch mail %(message_uid)s from server %(server)s",
+                        {"message_uid": message_uid, "server": self.server_id.name},
+                    )
             # What this mail did is fixed together with the cursor (in the job of the cron; see `_pull`), so
             # that a kill, or the end of the time of the job, takes back no mail that was taken before it.
             if self._in_the_job() and self.fetch_new_uids_only:
@@ -633,6 +638,52 @@ class FetchmailServerFolder(models.Model):
         taken = MailsNotTaken(failed_mails)
         taken.unfinished = out_of_time
         return taken
+
+    def _pass_over_unparsed_mail(self, connection, message_uid, error):
+        """Whether the mail that raised is one that cannot be parsed and was written down (`_keep_unparsed_mail`), so that the pass goes past it.
+
+        Parsing takes the bytes of the mail and nothing else: a mail that fails to parse fails at every pass, and the cursor that stays before it stops the folder for good. Anything
+        later (the books, the mailbox) depends on something that can change, and the mail waits as before. So the mail is fetched again, without marking it seen, and parsed: a mail
+        that parses, a mailbox that does not answer, or a hook that fails mean "not passed". An error of the database is not caught (see `_pull`).
+        """
+        try:
+            message = self.fetch_msg(connection, message_uid, mark_seen=False)
+        except Exception:
+            return False
+        try:
+            self._get_message_dict(message)
+        except psycopg2.Error:
+            raise
+        except Exception:
+            pass
+        else:
+            return False
+        try:
+            with self.env.cr.savepoint():
+                self._keep_unparsed_mail(message_uid, message, error)
+        except psycopg2.Error:
+            raise
+        except Exception:
+            _logger.exception(
+                "Failed to write down the mail %(message_uid)s of folder %(folder)s on server %(server)s that cannot be parsed",
+                {"message_uid": message_uid, "folder": self.path, "server": self.server_id.name},
+            )
+            return False
+        return True
+
+    def _keep_unparsed_mail(self, message_uid, message, error):
+        """Write down a mail that cannot be parsed and that the pass goes past: the cursor does not stay before it.
+
+        `message` is the mail as the mailbox gave it (bytes), `error` what its parsing raised. The mail itself stays in the mailbox, unmarked. By default the log is all: inherit this
+        to keep the refusal where the people of the books look. It is asked again for the same mail whenever the mail is read again (a folder without a cursor is read from its
+        start at every pass), so what it writes must not be written twice. When it raises (not a database error) nothing was written down and the mail is not passed.
+        """
+        self.ensure_one()
+        _logger.error(
+            "Mail %(message_uid)s of folder %(folder)s on server %(server)s cannot be parsed and the pass goes past it",
+            {"message_uid": message_uid, "folder": self.path, "server": self.server_id.name},
+            exc_info=error,
+        )
 
     def get_message_uids(self, connection, criteria):
         """Return imap ids of messages to process"""
@@ -669,7 +720,7 @@ class FetchmailServerFolder(models.Model):
         self.ensure_one()
         thread_id = None
         thread_model = self.env["mail.thread"]
-        message_org = self.fetch_msg(connection, message_uid)
+        message_org = self.fetch_msg(connection, message_uid, mark_seen=False)
         if self.match_algorithm == "odoo_standard":
             thread_id = thread_model.message_process(
                 self.model_id.model,
@@ -709,10 +760,16 @@ class FetchmailServerFolder(models.Model):
                 }
             ).run()
 
-    def fetch_msg(self, connection, message_uid):
-        """Select a single message from a folder."""
+    def fetch_msg(self, connection, message_uid, mark_seen=None):
+        """Select a single message from a folder.
+
+        `mark_seen` says whether the fetch itself marks the mail seen (`RFC822`); left out, it does when the folder marks mail "Immediately on fetch". A pass does not
+        (`apply_matching`): what marks a mail seen is what happens to it afterwards (`update_msg`), so that a mail that failed, or that was refused, is still unseen.
+        """
         self.ensure_one()
-        command = "(RFC822)" if self.seen == "on_fetch" else "(BODY.PEEK[])"
+        if mark_seen is None:
+            mark_seen = self.seen == "on_fetch"
+        command = "(RFC822)" if mark_seen else "(BODY.PEEK[])"
         result, msgdata = connection.uid("fetch", message_uid, command)
         if result != "OK":
             raise UserError(
@@ -729,7 +786,7 @@ class FetchmailServerFolder(models.Model):
 
     def update_msg(self, connection, message_uid, matched=True, flagged=False):
         """Update msg in imap folder depending on match and settings."""
-        if self.seen == "all" or (matched and self.seen == "matching"):
+        if self.seen in ("on_fetch", "all") or (matched and self.seen == "matching"):
             connection.uid("store", message_uid, "+FLAGS", "\\Seen")
         if matched:
             if self.delete_matching:
