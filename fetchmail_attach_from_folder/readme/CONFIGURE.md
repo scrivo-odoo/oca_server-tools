@@ -81,9 +81,10 @@ taken in is marked as `Mark email as seen` says. A reader can appear
 later, with a new image or, for the few charsets that libraries of the image
 register only when they are first imported, in a process that is already
 running. The pull does not take such a mail again: attach it with `Attach Mail
-Manually` once the reader is there. Any other failure, including memory, access,
-database and network errors and any parse failure that is not one of these two,
-holds the cursor as before. The option is off by default, and `Attach Mail
+Manually` once the reader is there. Until then the wizard opens with the other
+mails of the folder and leaves that mail out, naming it in the log. Any other
+failure, including memory, access, database and network errors and any parse
+failure that is not one of these two, holds the cursor as before. The option is off by default, and `Attach Mail
 Manually` does not use it.
 
 A pull fetches a mail without marking it seen. `Mark email as seen`:
