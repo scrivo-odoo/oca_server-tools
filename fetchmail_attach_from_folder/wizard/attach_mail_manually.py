@@ -46,9 +46,26 @@ class AttachMailManually(models.TransientModel):
         criteria = "FLAGGED" if folder.flag_nonmatching else folder.get_criteria()
         message_uids = folder.get_message_uids(connection, criteria)
         for message_uid in message_uids[0].split():
-            mail_message = folder._get_message_dict(
-                folder.fetch_msg(connection, message_uid)
-            )
+            try:
+                mail_message = folder._get_message_dict(
+                    folder.fetch_msg(connection, message_uid)
+                )
+            except Exception as error:
+                # One mail nothing can read must not close the wizard for the rest of
+                # the folder; any other failure is the person's to see.
+                if not folder._raised_by_the_bytes(error):
+                    raise
+                _logger.warning(
+                    "Mail %(message_uid)s of folder %(folder)s on server %(server)s "
+                    "cannot be parsed and is left out of the wizard",
+                    {
+                        "message_uid": message_uid,
+                        "folder": folder.path,
+                        "server": folder.server_id.name,
+                    },
+                    exc_info=error,
+                )
+                continue
             defaults["mail_ids"].append(
                 (0, 0, self._prepare_mail(folder, message_uid, mail_message))
             )

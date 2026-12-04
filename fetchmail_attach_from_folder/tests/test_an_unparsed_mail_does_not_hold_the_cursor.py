@@ -22,10 +22,12 @@ import email
 import email.contentmanager
 import email.policy
 import itertools
+import re
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
 from odoo.exceptions import AccessError, UserError
+from odoo.tests.common import TransactionCase
 
 from .test_a_pass_keeps_its_progress import CURSOR, CronPassCase
 from .test_one_pass_one_transaction import PAYER, STRANGER, number
@@ -73,11 +75,15 @@ def a_codec_registered(name):
 @contextmanager
 def a_handler_registered(maintype):
     manager = email.contentmanager.raw_data_manager
+    standing = manager.get_handlers.get(maintype)
     manager.add_get_handler(maintype, email.contentmanager.get_non_text_content)
     try:
         yield
     finally:
-        manager.get_handlers.pop(maintype, None)
+        if standing is None:
+            manager.get_handlers.pop(maintype, None)
+        else:
+            manager.get_handlers[maintype] = standing
 
 
 class UnparsedCase(CronPassCase):
@@ -428,12 +434,11 @@ class TestTheReaderComesLater(UnparsedCase):
                         wizard_model = self.env["fetchmail.attach.mail.manually"].with_context(folder_id=folder.id)
                         # not `assertRaises`: the one of Odoo opens a point on the cursor of the test
                         try:
-                            wizard_model.create({})
+                            before = wizard_model.create({})
                         except (KeyError, LookupError):
-                            refused = True
-                        else:
-                            refused = False
-                        self.assertTrue(refused, "the wizard listed a mail that no reader can read")
+                            before = None
+                        self.assertIsNotNone(before, "the wizard did not open for a folder with a mail that no reader can read")
+                        self.assertEqual(len(before.mail_ids), 0, "the wizard listed a mail that no reader can read")
                         with reader():
                             wizard = wizard_model.create({})
                             self.assertEqual(len(wizard.mail_ids), 1)
@@ -444,6 +449,101 @@ class TestTheReaderComesLater(UnparsedCase):
                     self.assertEqual(self.letter_flags(server, "1"), initial, "taking the mail by hand changed the flag of a mailbox that marks nothing")
                     self.run_with(server, hook)
                     self.assertEqual([uid for uid, _raw, _error in calls], ["1", "1"], "without the reader the pass did not pass the mail again")
+
+
+WIZARD_LOGGER = "odoo.addons.fetchmail_attach_from_folder.wizard.attach_mail_manually"
+
+
+class TestTheManualWizardOpensWithOneUnreadableMail(UnparsedCase):
+    """`Attach Mail Manually` lists the mails of a folder that can be read and leaves out the one nothing can read, and only that one.
+
+    A mail that no reader can read is passed by the pass and waits for the wizard (see above). The wizard that refuses to open because of it takes the other mails of the folder away from the
+    person too. What it does with a failure that is not a failure of the bytes of a mail (the mailbox, the access, the books) stays as it was: the person is told.
+    """
+
+    def wizard_of(self, server):
+        return self.env["fetchmail.attach.mail.manually"].with_context(folder_id=server.folder_ids.id)
+
+    def opened(self, server):
+        """The wizard the person gets for the folder, and the exception that stopped the opening (not `assertRaises`: the one of Odoo opens a point on the cursor of the test)."""
+        with self.cron_pass(PLENTY):
+            try:
+                return self.wizard_of(server).create({}), None
+            except Exception as error:  # noqa: BLE001
+                return None, error
+
+    def test_the_wizard_opens_with_the_mails_that_can_be_read_and_names_the_one_that_cannot(self):
+        for label, charset in (("unknown type", None), ("unknown charset", "unknown-8bit")):
+            with self.subTest(label):
+                self.fresh()
+                middle = self.unparsable(PAYER, "u") if charset is None else self.with_charset(PAYER, "u", charset)
+                server = self.three({}, middle=middle)
+                with self.assertLogs(WIZARD_LOGGER, "WARNING") as logged:
+                    wizard, error = self.opened(server)
+                    self.assertIsNone(error, f"{label}: the wizard did not open: {error!r}")
+                self.assertEqual([line.message_uid for line in wizard.mail_ids], ["1", "3"], f"{label}: the wizard does not hold the mails that can be read, and only them")
+                self.assertTrue(
+                    any(re.search(r"\b2\b", line) and "S1" in line for line in logged.output),
+                    f"{label}: the mail that was left out is not named in the log with its UID and folder",
+                )
+
+    def test_a_folder_of_one_mail_that_cannot_be_read_opens_an_empty_wizard(self):
+        self.partner()
+        server = self.server("S", [("S1", {})], mailbox={"S1": [(self.unparsable(PAYER, "only"), [])]})
+        self.commit()
+        wizard, error = self.opened(server)
+        self.assertIsNone(error, f"the wizard did not open: {error!r}")
+        self.assertEqual(len(wizard.mail_ids), 0)
+
+    def test_a_failure_that_is_not_of_the_bytes_of_a_mail_still_stops_the_wizard(self):
+        """Each failure is raised for the second mail only, a mail that reads well: the stop is the wizard's answer to the failure, not to the mail."""
+        failures = {
+            "the mailbox does not give the mail": ("fetchmail.server.folder", "fetch_msg", lambda args: number(args[1]) == "2", lambda: UserError("the mailbox did not answer")),
+            "the access is refused": ("mail.thread", "_get_parent_message", lambda args: "-g@" in args[0]["message_id"], lambda: AccessError("the search of the parent is not allowed")),
+            "the disk fails": ("mail.thread", "_get_parent_message", lambda args: "-g@" in args[0]["message_id"], lambda: OSError("no space left")),
+            "a KeyError of the environment": ("mail.thread", "_get_parent_message", lambda args: "-g@" in args[0]["message_id"], lambda: KeyError("no.such.model")),
+        }
+        for label, (model, method, marks, make) in failures.items():
+            with self.subTest(label):
+                self.fresh()
+                server = self.three({}, middle=self.letter(PAYER, "g"))
+                original = getattr(self.registry[model], method)
+
+                def replaced(owner, *args, marks=marks, make=make, original=original):
+                    if marks(args):
+                        raise make()
+                    return original(owner, *args)
+
+                with patch.object(self.registry[model], method, replaced):
+                    wizard, error = self.opened(server)
+                self.assertIsNone(wizard, f"{label}: the wizard opened over a failure that is not of the bytes of a mail")
+                self.assertIsNotNone(error)
+
+
+class TestTheHelperPutsBackWhatItFound(TransactionCase):
+    """`a_handler_registered` returns the handler the key had before it, and leaves no key where there was none: a handler that was there is not lost to a probe."""
+
+    KEY = "xprobe"
+
+    def setUp(self):
+        super().setUp()
+        self.manager = email.contentmanager.raw_data_manager
+        self.addCleanup(self.manager.get_handlers.pop, self.KEY, None)
+
+    def test_the_handler_that_stood_under_the_key_is_there_after_it(self):
+        def standing(message, *args, **kwargs):
+            return None
+
+        self.manager.add_get_handler(self.KEY, standing)
+        with a_handler_registered(self.KEY):
+            self.assertIsNot(self.manager.get_handlers[self.KEY], standing, "the helper registered no handler of its own")
+        self.assertIs(self.manager.get_handlers.get(self.KEY), standing, "the handler that stood under the key was lost")
+
+    def test_a_key_that_had_no_handler_has_none_after_it(self):
+        self.assertNotIn(self.KEY, self.manager.get_handlers)
+        with a_handler_registered(self.KEY):
+            self.assertIn(self.KEY, self.manager.get_handlers)
+        self.assertNotIn(self.KEY, self.manager.get_handlers, "the helper left its handler behind")
 
 
 class TestAnUnparsedMailLeavesTheMailbox(UnparsedCase):
