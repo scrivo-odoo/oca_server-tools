@@ -74,8 +74,10 @@ part of a type no content handler is registered for, or a charset no codec is
 registered for): it fails at every pull, and the run does not stop before it.
 The pull passes it to `_keep_unparsed_mail` (which by default only logs; inherit
 it to keep the mail where people look) and the cursor goes past it. A pull does
-not change the flags of a mail (it fetches with `BODY.PEEK[]`): a mail that was
-unseen stays unseen and a mail that was seen stays seen. A reader can appear
+not change the flags of a mail it passes this way (it fetches with
+`BODY.PEEK[]` and sends the mailbox no command for it afterwards): a mail that
+was unseen stays unseen and a mail that was seen stays seen. A mail that is
+taken in is marked as `Mark email as seen` says. A reader can appear
 later, with a new image or, for the few charsets that libraries of the image
 register only when they are first imported, in a process that is already
 running. The pull does not take such a mail again: attach it with `Attach Mail
