@@ -19,5 +19,11 @@ and returns the records the mail belongs to:
                 return MyRule()
             return super()._get_algorithm()
 
+`fetch_msg(self, connection, message_uid, mark_seen=None)` takes a third
+argument: whether the fetch itself marks the mail as seen (`None` follows the
+folder's `Mark email as seen`). A scheduled pull calls it with `mark_seen=False`.
+An override written for the older `fetch_msg(self, connection, message_uid)`
+raises `TypeError` at every pull: add the argument and pass it on to `super()`.
+
 The tests of this module read a real IMAP server: see `tests/common.py` for
 where they look for it. Without one they are skipped.
