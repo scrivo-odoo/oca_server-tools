@@ -2,8 +2,10 @@
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl.html).
 import ast
 import email
+import email.contentmanager
 import email.policy
 import logging
+import os
 from collections import namedtuple
 from xmlrpc import client as xmlrpclib
 
@@ -29,6 +31,10 @@ MAILS_NOT_TAKEN_WORDS = (
 # Seconds the job of the cron must have left for the pass to start a folder or a mail. The pass is fixed after every mail, so a kill costs the mail it was on; this keeps it from starting what it
 # cannot finish. One call to the mailbox that is already going can still take MAIL_TIMEOUT (60 s) of the core: that is the mail a kill takes back, no more.
 STOP_BEFORE = 10.0
+
+# (class of the exception, function that raised it) in the file `email/contentmanager.py`: the two places where the email package gives up on the bytes of a part, because there is no
+# handler for its type (`get_content`) or no codec for its charset (`get_text_content`). The mail that raised one of them is passed by the cursor, see `_raised_by_the_bytes`.
+UNREADABLE_MAIL = frozenset({(KeyError, "get_content"), (LookupError, "get_text_content")})
 
 Pass = namedtuple("Pass", ["held", "skipped", "unfinished"], defaults=[frozenset()])
 Pass.__doc__ = """What a pass says to its caller. `held`: ids of the servers whose folders were not all read to their end and accepted, or never reached, so that nothing may take their error away. `skipped`: ids of the servers the walk never tried (an error of the database, or no time left). `unfinished`: ids of the servers whose folders were reached and read well but left before their end because the job had no time left."""
@@ -642,21 +648,16 @@ class FetchmailServerFolder(models.Model):
     def _pass_over_unparsed_mail(self, connection, message_uid, error):
         """Whether the mail that raised is one that cannot be parsed and was written down (`_keep_unparsed_mail`), so that the pass goes past it.
 
-        Parsing takes the bytes of the mail and nothing else: a mail that fails to parse fails at every pass, and the cursor that stays before it stops the folder for good. Anything
-        later (the books, the mailbox) depends on something that can change, and the mail waits as before. So the mail is fetched again, without marking it seen, and parsed: a mail
-        that parses, a mailbox that does not answer, or a hook that fails mean "not passed". An error of the database is not caught (see `_pull`).
+        A mail that fails to parse fails at every pass, and the cursor that stays before it stops the folder for good. Anything later (the books, the mailbox) depends on something
+        that can change, and the mail waits as before. The mail is passed only when `_raised_by_the_bytes` says its error is one the email package raises on the bytes of a part; then
+        it is fetched once more, without marking it seen, for the hook. A mailbox that does not answer, or a hook that fails, mean "not passed". An error of the database is not
+        caught (see `_pull`).
         """
+        if not self._raised_by_the_bytes(error):
+            return False
         try:
             message = self.fetch_msg(connection, message_uid, mark_seen=False)
         except Exception:
-            return False
-        try:
-            self._get_message_dict(message)
-        except psycopg2.Error:
-            raise
-        except Exception:
-            pass
-        else:
             return False
         try:
             with self.env.cr.savepoint():
@@ -670,6 +671,22 @@ class FetchmailServerFolder(models.Model):
             )
             return False
         return True
+
+    @staticmethod
+    def _raised_by_the_bytes(error):
+        """Whether `error` is one the email package raises on the bytes of a part that nothing can read, whatever the state of the books or the mailbox.
+
+        The decision takes two properties of the exception itself: its exact class and the function and file of the deepest frame of its trace, where it was raised. `KeyError`
+        and `LookupError` alone do not tell the bytes from the environment (`self.env["no.such.model"]`, any foreign code), the pair of the class and the place where the email
+        package decodes a part does. Not looked at: the chain of causes (`__cause__`, `__context__`), which only records what else was handled at that moment.
+        """
+        trace = error.__traceback__
+        if trace is None:
+            return False
+        while trace.tb_next is not None:
+            trace = trace.tb_next
+        code = trace.tb_frame.f_code
+        return (type(error), code.co_name) in UNREADABLE_MAIL and os.path.realpath(code.co_filename) == os.path.realpath(email.contentmanager.__file__)
 
     def _keep_unparsed_mail(self, message_uid, message, error):
         """Write down a mail that cannot be parsed and that the pass goes past: the cursor does not stay before it.
