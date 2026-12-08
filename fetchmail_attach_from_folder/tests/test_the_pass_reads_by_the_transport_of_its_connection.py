@@ -100,7 +100,7 @@ class TestAPassReadsByTheTransportOfItsConnection(PassCase):
         self.partner()
         named = [(at, [(key, self.letter(PAYER, token)) for key, token in letters]) for at, letters in changes]
         box = Changes(named, **values)
-        server = self.server("by-changes", [(FOLDER, {"fetch_new_uids_only": True})])
+        server = self.server("by-changes", [(FOLDER, {"fetch_new_uids_only": True, "match_algorithm": "odoo_standard"})])
         self.commit()
         return box, server, server.folder_ids
 
