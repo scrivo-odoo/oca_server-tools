@@ -535,6 +535,8 @@ class FetchmailServerFolder(models.Model):
                 _("Could not open folder %(folder)s on server %(server)s")
                 % {"folder": self.path, "server": self.server_id.name}
             )
+        if self._reads_by_changes(connection):
+            return connection.validity() or False
         _typ, data = connection.response("UIDVALIDITY")
         return data[0].decode() if data and data[0] else False
 

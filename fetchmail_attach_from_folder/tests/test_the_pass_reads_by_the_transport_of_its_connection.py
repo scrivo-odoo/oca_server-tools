@@ -22,6 +22,7 @@ What the probes expect comes from these sentences, not from the code under test:
 - the position never goes past a change with a mail that was not taken: of a change with two mails, the
   second raised, so the position stays before the change, and the pass after it reads the change again;
 - a mailbox that cannot list the mails refuses the folder and leaves the position where it was;
+- the validity of a folder is what the connection says once it opened the folder, and none when it says none;
 - the pass asks the connection for nothing outside the five calls above: the double raises on any other.
 
 The mails of a pass are routed by `message_process`, which is replaced here by a counter (as in
@@ -156,3 +157,11 @@ class TestAPassReadsByTheTransportOfItsConnection(PassCase):
         self.assertEqual(folder.last_uid, "3", "a pass that could not list moved the position")
         server.invalidate_recordset()
         self.assertTrue(server.error_message, "the refusal is not written on the server")
+
+    def test_the_validity_of_a_folder_read_by_changes_is_the_one_its_connection_gives_after_it_opened_the_folder(self):
+        box, server, folder = self.mailbox_by_changes((3, [("aa01", "a")]))
+        connection = box.transport()
+        self.assertEqual(folder._uid_validity(connection), "label-1")
+        self.assertEqual(box.calls, [("open", FOLDER, True)], "the folder was not opened read only before its validity was asked")
+        box.validity = None
+        self.assertFalse(folder._uid_validity(box.transport()), "a connection that gives no validity gave one")
