@@ -1,5 +1,5 @@
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl.html).
-"""A pass reads a folder through the transport of its connection, and its cursor is a position, not the number of a mail (plan 83, stage 83.2, step 1: the probes are red before the seam).
+"""A pass reads a folder through the transport of its connection, and its cursor is a position, not the number of a mail.
 
 A mailbox that is not IMAP (a mail API) has no number that grows with every mail: a mail has a key that is
 text, and the folder has a position that grows with every change of the folder, a change that may bring
