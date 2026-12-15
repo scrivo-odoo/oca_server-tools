@@ -263,7 +263,18 @@ class FetchmailServerFolder(models.Model):
         the server will not change a flag in it either.
         """
         self.ensure_one()
+        if self._reads_by_changes(connection):
+            connection.open(self.path, readonly=True)
+            return "OK", []
         return connection.select(self.path, readonly=not self._writes_to_mailbox())
+
+    @staticmethod
+    def _reads_by_changes(connection):
+        """Whether the connection is of a mailbox that is read by changes (a mail API), not an IMAP one: its class has `letters_after`. See `_retrieve_by_changes`.
+
+        The class is asked, not the object: a double that answers every name (`MagicMock`) is an IMAP connection here.
+        """
+        return callable(getattr(type(connection), "letters_after", None))
 
     def button_attach_mail_manually(self):
         self.ensure_one()
@@ -493,7 +504,7 @@ class FetchmailServerFolder(models.Model):
         """If archive folder specified, check existance and create when needed."""
         self.ensure_one()
         server = self.server_id
-        if not self.archive_path:
+        if not self.archive_path or self._reads_by_changes(connection):
             return
         if connection.select(self.archive_path)[0] != "OK":
             connection.create(self.archive_path)
@@ -524,6 +535,8 @@ class FetchmailServerFolder(models.Model):
                 _("Could not open folder %(folder)s on server %(server)s")
                 % {"folder": self.path, "server": self.server_id.name}
             )
+        if self._reads_by_changes(connection):
+            return connection.validity() or False
         _typ, data = connection.response("UIDVALIDITY")
         return data[0].decode() if data and data[0] else False
 
@@ -587,6 +600,8 @@ class FetchmailServerFolder(models.Model):
         database in the point of a mail is not caught: it stops the pass.
         """
         self.ensure_one()
+        if self._reads_by_changes(connection):
+            return self._retrieve_by_changes(connection)
         criteria = self.get_criteria()
         uid_validity = was_new = False
         if self.fetch_new_uids_only:
@@ -610,28 +625,12 @@ class FetchmailServerFolder(models.Model):
         failed_mails = 0
         out_of_time = False
         for position, message_uid in enumerate(uids, 1):
-            # We will accept exceptions for single messages
-            try:
-                self.env.cr.execute("savepoint apply_matching")
-                self.apply_matching(connection, message_uid)
-                self.env.cr.execute("release savepoint apply_matching")
+            if self._take_mail(connection, message_uid):
                 if not failed:
                     done_uids.append(message_uid)
-            except Exception as error:
-                self.env.cr.execute("rollback to savepoint apply_matching")
-                if isinstance(error, psycopg2.Error):
-                    # the books could not take it: the pass stops (see `_pull`)
-                    raise
-                if self._pass_over_unparsed_mail(connection, message_uid, error):
-                    if not failed:
-                        done_uids.append(message_uid)
-                else:
-                    failed = True
-                    failed_mails += 1
-                    _logger.exception(
-                        "Failed to fetch mail %(message_uid)s from server %(server)s",
-                        {"message_uid": message_uid, "server": self.server_id.name},
-                    )
+            else:
+                failed = True
+                failed_mails += 1
             # What this mail did is fixed together with the cursor (in the job of the cron; see `_pull`), so
             # that a kill, or the end of the time of the job, takes back no mail that was taken before it.
             if self._in_the_job() and self.fetch_new_uids_only:
@@ -644,6 +643,83 @@ class FetchmailServerFolder(models.Model):
         taken = MailsNotTaken(failed_mails)
         taken.unfinished = out_of_time
         return taken
+
+    def _take_mail(self, connection, message_uid):
+        """Take one mail into the books in a point of its own: True when it was taken or passed as one that cannot be parsed, False when it failed (logged).
+
+        An error of the database is not caught: the books could not take it and the pass stops (see `_pull`).
+        """
+        # We will accept exceptions for single messages
+        try:
+            self.env.cr.execute("savepoint apply_matching")
+            self.apply_matching(connection, message_uid)
+            self.env.cr.execute("release savepoint apply_matching")
+            return True
+        except Exception as error:
+            self.env.cr.execute("rollback to savepoint apply_matching")
+            if isinstance(error, psycopg2.Error):
+                raise
+            if self._pass_over_unparsed_mail(connection, message_uid, error):
+                return True
+            _logger.exception(
+                "Failed to fetch mail %(message_uid)s from server %(server)s",
+                {"message_uid": message_uid, "server": self.server_id.name},
+            )
+            return False
+
+    def _retrieve_by_changes(self, connection):
+        """Retrieve the mails of one folder of a mailbox that is read by changes (a mail API); what `retrieve_imap_folder` returns.
+
+        The connection answers five calls and nothing else: `open(path, readonly)`, `validity()`, `letters_after(position)`, `raw(key)`, `close()` and `logout()`.
+        A mail has a key (text) and the pair `(key, position)` says after which change of the folder it came; mails of one change share the position, and `letters_after(False)` reads
+        the folder from its start. The cursor (`last_uid`, `uid_validity`) holds the position and the validity: it goes to the position of a change only when every mail of it, and
+        of every change before it, was taken, so a mail that failed is read again by the next pass. A mailbox that cannot be marked, flagged, deleted from or archived refuses a
+        folder that says it should (`_writes_to_mailbox`) before anything is read.
+        """
+        if self._writes_to_mailbox():
+            raise UserError(
+                _(
+                    "Folder %(folder)s on server %(server)s is read through a connection that only reads, so it cannot mark the mail as seen, flag it, delete it or move it to an archive. Set "
+                    "Mark email as seen to Never and turn off Flag Non-Matching Emails, Delete Matched Emails and the archive folder.",
+                    folder=self.path,
+                    server=self.server_id.name,
+                )
+            )
+        connection.open(self.path, readonly=True)
+        validity = connection.validity()
+        was_new = False
+        if self.fetch_new_uids_only:
+            if self.uid_validity and validity != self.uid_validity:
+                self._stop_for_changed_uid_validity(validity)
+            was_new = bool(validity and validity == self.uid_validity and self.last_uid)
+        start = self.last_uid if was_new else False
+        letters = list(connection.letters_after(start))
+        done = None  # the position of the last change whose mails were all taken, in the unbroken run
+        failed_mails = 0
+        out_of_time = False
+        for index, (key, position) in enumerate(letters, 1):
+            if not self._take_mail(connection, key):
+                failed_mails += 1
+            if not failed_mails and (index == len(letters) or letters[index][1] != position):
+                done = position
+            if self._in_the_job() and self.fetch_new_uids_only:
+                self._remember_position(validity, done or start)
+            if self._progress(1) < STOP_BEFORE and index < len(letters):
+                out_of_time = True
+                break
+        if self.fetch_new_uids_only:
+            self._remember_position(validity, done or start)
+        taken = MailsNotTaken(failed_mails)
+        taken.unfinished = out_of_time
+        return taken
+
+    def _remember_position(self, validity, position):
+        """Keep the position the unbroken run of changes taken by this pass ends at, and the validity."""
+        self.ensure_one()
+        if not validity:
+            return
+        if (position, validity) != (self.last_uid, self.uid_validity):
+            self.write({"last_uid": position, "uid_validity": validity})
 
     def _pass_over_unparsed_mail(self, connection, message_uid, error):
         """Whether the mail that raised is one that cannot be parsed and was written down (`_keep_unparsed_mail`), so that the pass goes past it.
@@ -710,6 +786,14 @@ class FetchmailServerFolder(models.Model):
         # two should not be confused.
         self.ensure_one()
         server = self.server_id
+        if self._reads_by_changes(connection):
+            raise UserError(
+                _(
+                    "Server %(server)s is read through a connection that only reads and has no IMAP search: it cannot list the mails of folder %(folder)s by criteria, as the wizard Attach Mail Manually asks.",
+                    folder=self.path,
+                    server=server.name,
+                )
+            )
         _logger.info(
             "start checking for emails in folder %(folder)s on server %(server)s",
             {"folder": self.path, "server": server.name},
@@ -784,6 +868,8 @@ class FetchmailServerFolder(models.Model):
         (`apply_matching`): what marks a mail seen is what happens to it afterwards (`update_msg`), so that a mail that failed, or that was refused, is still unseen.
         """
         self.ensure_one()
+        if self._reads_by_changes(connection):
+            return connection.raw(message_uid)
         if mark_seen is None:
             mark_seen = self.seen == "on_fetch"
         command = "(RFC822)" if mark_seen else "(BODY.PEEK[])"
@@ -802,7 +888,9 @@ class FetchmailServerFolder(models.Model):
         return message_org
 
     def update_msg(self, connection, message_uid, matched=True, flagged=False):
-        """Update msg in imap folder depending on match and settings."""
+        """Update msg in imap folder depending on match and settings; a connection that only reads (`_reads_by_changes`) has nothing to update."""
+        if self._reads_by_changes(connection):
+            return
         if self.seen in ("on_fetch", "all") or (matched and self.seen == "matching"):
             connection.uid("store", message_uid, "+FLAGS", "\\Seen")
         if matched:
@@ -816,6 +904,8 @@ class FetchmailServerFolder(models.Model):
 
     def _archive_msg(self, connection, message_uid):
         """Archive message. Folder should already have been created."""
+        if self._reads_by_changes(connection):
+            return
         connection.uid("copy", message_uid, self.archive_path)
         connection.uid("store", message_uid, "+FLAGS", "\\Deleted")
         connection.expunge()
