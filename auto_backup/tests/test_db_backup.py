@@ -175,6 +175,20 @@ class TestDbBackup(common.TransactionCase):
             # No error was raised, test pass
             self.assertTrue(True)
 
+    def test_cleanup_failure_is_reported_on_the_record(self):
+        """A cleanup that fails posts the failure message, it does not raise"""
+        rec_id = self.new_record("local")
+        self.addCleanup(shutil.rmtree, rec_id.folder, ignore_errors=True)
+        # A directory carries the name of an old backup: removing it as a file fails
+        old_date = datetime.now(timezone.utc) - timedelta(days=3)
+        os.makedirs(os.path.join(rec_id.folder, rec_id.filename(old_date)))
+
+        rec_id.cleanup()
+
+        subtype = self.env.ref("auto_backup.mail_message_subtype_failure")
+        failed = rec_id.message_ids.filtered(lambda m: m.subtype_id == subtype)
+        self.assertEqual(1, len(failed))
+
     def test_action_backup_sftp_remote_open(self):
         """It should open remote file w/ proper args"""
         rec_id = self.new_record()
