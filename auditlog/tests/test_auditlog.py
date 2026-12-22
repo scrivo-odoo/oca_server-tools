@@ -342,6 +342,46 @@ class TestAuditlogFull(AuditLogRuleCommon, AuditlogCommon):
         for env in self.env.transaction.envs:
             self.assertIn(category.id, env._field_dirty.get(name_field, ()))
 
+    def test_full_log_logs_a_second_write_of_the_same_record_in_the_same_call_chain(
+        self,
+    ):
+        """A second write of the same record in the same call chain is logged too.
+
+        A write hands its guard against recursion down the context to everything
+        it calls. Two writes of one record made one after the other under the
+        same guard, as a write that goes on to write that record twice makes
+        them, are both logged: the second is a new write, not a nested one.
+        """
+        self.create_rule(
+            {
+                "name": "testrule for categories",
+                "model_id": self.env.ref("base.model_res_partner_category").id,
+                "log_write": True,
+                "log_type": "full",
+            }
+        ).set_to_confirmed()
+        category = self.env["res.partner.category"].create({"name": "before"})
+        under_one_guard = category.with_context(auditlog_guard=set())
+        under_one_guard.write({"name": "one"})
+        under_one_guard.write({"name": "two"})
+        logs = self.env["auditlog.log"].search(
+            [
+                ("model_id", "=", self.env.ref("base.model_res_partner_category").id),
+                ("method", "=", "write"),
+                ("res_id", "=", category.id),
+            ],
+            order="id",
+        )
+        self.assertEqual(
+            [
+                (line.old_value_text, line.new_value_text)
+                for log in logs
+                for line in log.line_ids
+                if line.field_name == "name"
+            ],
+            [("before", "one"), ("one", "two")],
+        )
+
 
 class TestAuditlogExportData(AuditLogRuleCommon):
     @classmethod
