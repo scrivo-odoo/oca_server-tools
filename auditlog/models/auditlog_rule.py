@@ -478,37 +478,41 @@ class AuditlogRule(models.Model):
                 return write_full.origin(self, vals, **kwargs)
             guard.update(guard_keys)
             self = self.with_context(auditlog_guard=guard, auditlog_disabled_read=True)
-            rule_model = self.env["auditlog.rule"]
-            fields_list = rule_model.get_auditlog_fields(self)
-            records_write = (
-                self.filtered(lambda r: not isinstance(r.id, NewId))
-                .sudo()
-                .with_context(prefetch_fields=False)
-            )
-            if not records_write:
-                return write_full.origin(self, vals, **kwargs)
+            try:
+                rule_model = self.env["auditlog.rule"]
+                fields_list = rule_model.get_auditlog_fields(self)
+                records_write = (
+                    self.filtered(lambda r: not isinstance(r.id, NewId))
+                    .sudo()
+                    .with_context(prefetch_fields=False)
+                )
+                if not records_write:
+                    return write_full.origin(self, vals, **kwargs)
 
-            with ThrowAwayCache(self.env):
-                old_values = {d["id"]: d for d in records_write.read(fields_list)}
+                with ThrowAwayCache(self.env):
+                    old_values = {d["id"]: d for d in records_write.read(fields_list)}
 
-            result = write_full.origin(self, vals, **kwargs)
-            self.flush_recordset()
-            if self.env.user in users_to_exclude:
+                result = write_full.origin(self, vals, **kwargs)
+                self.flush_recordset()
+                if self.env.user in users_to_exclude:
+                    return result
+
+                with ThrowAwayCache(self.env):
+                    new_values = {d["id"]: d for d in records_write.read(fields_list)}
+
+                rule_model.sudo().create_logs(
+                    self.env.uid,
+                    self._name,
+                    records_write.ids,
+                    "write",
+                    old_values,
+                    new_values,
+                    {"log_type": log_type},
+                )
                 return result
-
-            with ThrowAwayCache(self.env):
-                new_values = {d["id"]: d for d in records_write.read(fields_list)}
-
-            rule_model.sudo().create_logs(
-                self.env.uid,
-                self._name,
-                records_write.ids,
-                "write",
-                old_values,
-                new_values,
-                {"log_type": log_type},
-            )
-            return result
+            finally:
+                # guarded while their own write runs, not for the rest of the request
+                guard.difference_update(guard_keys)
 
         def write_fast(self, vals, **kwargs):
             self = self.with_context(auditlog_disabled_read=True)
